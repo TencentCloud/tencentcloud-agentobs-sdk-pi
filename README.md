@@ -58,8 +58,9 @@ const resourceLoader = new DefaultResourceLoader({
 |---|---|---|---|
 | `endpoint` | `CLS_ENDPOINT` | — | CLS 接入点，如 `ap-guangzhou.cls.tencentcs.com`。**不写协议时默认 `https://`**；显式写 `http://` 才会明文（仅限本地联调/内网代理） |
 | `topicId` | `CLS_TOPIC_ID` | — | 日志主题 ID |
-| `secretId` / `secretKey` | `CLS_SECRET_ID` / `CLS_SECRET_KEY` | — | 强鉴权（推荐） |
-| `uin` | `CLS_UIN` | — | 弱鉴权（纯数字 UIN，主题需开启匿名写入），与强鉴权二选一 |
+| `apiKey` | `CLS_API_KEY` | — | API Key 鉴权，请求只带 `x-cls-apikey` 头、不签名。多种凭证同时配置时优先级为 API Key > SecretId/SecretKey > UIN。只允许可打印 ASCII（不含空白），否则启动时告警并降级为 `none`，不会回退到其他鉴权方式。`otlp` 导出器发往 CLS 接入点时同样生效（见下文） |
+| `secretId` / `secretKey` | `CLS_SECRET_ID` / `CLS_SECRET_KEY` | — | 签名鉴权 |
+| `uin` | `CLS_UIN` | — | 弱鉴权（纯数字 UIN，主题需开启匿名写入） |
 | `serviceName` | `CLS_SERVICE_NAME` / `OTEL_SERVICE_NAME` | `pi-coding-agent` | span 的 `service` 字段 |
 | `resourceAttributes` | `OTEL_RESOURCE_ATTRIBUTES` | — | `k=v,k2=v2`，附加到 entry/agent span |
 | `captureContent` | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | `true` | 是否采集 prompt / 回复 / 工具参数与结果 / system prompt / 工具定义 |
@@ -79,11 +80,12 @@ const resourceLoader = new DefaultResourceLoader({
 ```sh
 export CLS_ENDPOINT=ap-guangzhou.cls.tencentcs.com
 export CLS_TOPIC_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-export CLS_SECRET_ID=AKID...
-export CLS_SECRET_KEY=...
+export CLS_API_KEY=cls_ik_...          # 或 CLS_SECRET_ID + CLS_SECRET_KEY
 export CLS_SERVICE_NAME=pi-dev
 pi
 ```
+
+API Key 模式与 SDK 自带传输一样走 axios，遵循 `HTTP_PROXY` / `HTTPS_PROXY`。
 
 本地先看效果、不上报：
 
@@ -109,6 +111,16 @@ export AGENTOBS_EXPORTER=otlp
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://ap-guangzhou.cls.tencentcs.com/v1/traces   # 内网用 .cls.tencentyun.com
 export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Basic $(printf '%s:%s' "$CLS_SECRET_ID" "$CLS_SECRET_KEY" | base64),topic_id=$CLS_TOPIC_ID"
 export OTEL_SERVICE_NAME=pi-dev
+pi
+```
+
+用 API Key 时不用拼鉴权头：设置 `CLS_API_KEY` 和 `CLS_TOPIC_ID`，扩展会在 OTLP 请求上自动补 `x-cls-apikey` 与 `topic_id`。只对 CLS 官方域名（`*.cls.tencentcs.com` / `*.cls.tencentyun.com`）生效，发往其他 Collector 时不会带上 key 并告警一次；已在 `otlpHeaders` / `OTEL_EXPORTER_OTLP_*_HEADERS` 中显式配置的同名头不覆盖。CLS 的 OTLP 接入点只接收 `http/protobuf`。
+
+```sh
+export AGENTOBS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://ap-guangzhou.cls.tencentcs.com/v1/traces
+export CLS_API_KEY=cls_ik_...
+export CLS_TOPIC_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 pi
 ```
 
@@ -166,7 +178,8 @@ npm run test:fast # 跳过慢用例
 npm run demo      # console 导出器，打印 span 调用树
 npm run probe     # 只打印 Pi 原始扩展事件时序（不埋点），用于升级 Pi 后复核
 npm run verify:real  # 真实环境：npm pack → pi install → 真实 pi CLI 进程 → 真实 CLS 上报 → SearchLog 回查校验
-                     # 需要 CLS_*（密钥需有 SearchLog/DescribeIndex 权限）；每个场景自动再跑一遍 OTLP 通道
+                     # 需要 CLS_*（密钥需有 SearchLog/DescribeIndex 权限）；设置 CLS_API_KEY 时两条通道都只用 API Key 上报，
+                     # secret 仅用于回查；每个场景自动再跑一遍 OTLP 通道
                      #（默认复用 CLS 自带的 OTLP/HTTP 接入点，REAL_OTLP=0 关闭，REAL_OTLP_ENDPOINT 换自建后端），
                      # 并对比两条通道落库后的结构与关键属性；可选 REAL_LLM_BASE_URL/REAL_LLM_API_KEY/REAL_LLM_MODEL 走真实模型；
                      # --install=pack|dir|ext，--cases=a,b

@@ -158,7 +158,7 @@ describe("OTLP exporter (@opentelemetry/exporter-trace-otlp-proto|-http 0.301)",
 			assert.equal(r.url, "/v1/traces");
 			assert.equal(r.headers["content-type"], "application/x-protobuf");
 			assert.equal(r.headers.authorization, "Bearer test-token");
-			assert.match(String(r.headers["user-agent"]), /agentobs-pi\/0\.1\.0/);
+			assert.match(String(r.headers["user-agent"]), /agentobs-pi\/0\.1\.1/);
 		}
 		const spans = col.spans;
 		// entry + agent + step×3(attempt1 失败轮, attempt2 的 round_2/round_3) + chat×3 + tool×1
@@ -186,7 +186,7 @@ describe("OTLP exporter (@opentelemetry/exporter-trace-otlp-proto|-http 0.301)",
 		assert.equal(entry.resource["service.name"], "pi-otlp-e2e");
 		assert.equal(entry.resource["deployment.environment"], "test");
 		assert.equal(entry.resource["telemetry.sdk.name"], "tencentcloud-agentobs-sdk-pi");
-		assert.deepEqual(entry.scope, { name: "tencentcloud-agentobs-sdk-pi", version: "0.1.0" });
+		assert.deepEqual(entry.scope, { name: "tencentcloud-agentobs-sdk-pi", version: "0.1.1" });
 		// 属性类型保真（数字仍是数字）+ 内容属性
 		const agent = byKind("agent")[0]!;
 		assert.equal(agent.attributes["pi.agent.attempts"], 2);

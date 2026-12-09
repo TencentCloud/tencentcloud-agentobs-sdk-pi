@@ -30,6 +30,11 @@ export interface AgentObsOptions {
 	otlpCompression?: "gzip" | "none";
 	endpoint?: string;
 	topicId?: string;
+	/**
+	 * CLS API Key（x-cls-apikey 请求头），不传时读 CLS_API_KEY。优先级 API Key > secretId/secretKey > uin。
+	 * exporter=otlp 且接入点是 CLS 域名时，同样用于 OTLP 通道（自动补 x-cls-apikey / topic_id 请求头）
+	 */
+	apiKey?: string;
 	secretId?: string;
 	secretKey?: string;
 	uin?: string;
@@ -59,6 +64,8 @@ export interface ResolvedConfig {
 	otlpCompression?: "gzip" | "none";
 	endpoint: string;
 	topicId: string;
+	/** 已校验的 API Key；为空表示不用 API Key 鉴权 */
+	apiKey: string;
 	secretId: string;
 	secretKey: string;
 	uin: string;
@@ -123,6 +130,37 @@ export function normalizeEndpoint(raw: string): string {
 	return `https://${v}`;
 }
 
+const API_KEY_INVALID = "CLS_API_KEY (must be printable ASCII without whitespace)";
+const CLS_HOST = /\.cls\.tencent(cs|yun)\.com$/i;
+
+/**
+ * exporter=otlp 且接入点是 CLS 时，用 API Key 补齐 CLS OTLP 所需的 x-cls-apikey / topic_id 请求头。
+ * 只认 CLS 官方域名，避免把 key 发给任意 Collector；用户已显式配置（options 或 OTEL_EXPORTER_OTLP_*_HEADERS）的同名头不覆盖。
+ * 官方 exporter 会把这里传入的头与环境变量里的头合并，所以只需给出缺的那几个。
+ */
+function clsOtlpHeaders(apiKey: string, topicId: string, opts: AgentObsOptions, env: NodeJS.ProcessEnv, warnings: string[]): Record<string, string> | undefined {
+	const target = opts.otlpEndpoint ?? env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ?? env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "";
+	let host = "";
+	try {
+		host = new URL(target).hostname;
+	} catch {
+		// 地址缺省或非法：交给官方 exporter 处理，这里不注入
+	}
+	if (!CLS_HOST.test(host)) {
+		warnings.push("CLS_API_KEY is set but the OTLP endpoint is not a CLS host, the key is not sent");
+		return opts.otlpHeaders;
+	}
+	const present = new Set(
+		[...Object.keys(opts.otlpHeaders ?? {}), ...[env.OTEL_EXPORTER_OTLP_HEADERS, env.OTEL_EXPORTER_OTLP_TRACES_HEADERS].flatMap((raw) =>
+			(raw ?? "").split(",").map((pair) => pair.split("=")[0]!.trim()),
+		)].map((k) => k.toLowerCase()),
+	);
+	const headers: Record<string, string> = {};
+	if (!present.has("x-cls-apikey")) headers["x-cls-apikey"] = apiKey;
+	if (topicId && !present.has("topic_id")) headers.topic_id = topicId;
+	return { ...headers, ...(opts.otlpHeaders ?? {}) };
+}
+
 /**
  * 协议：显式选项 > OTEL_EXPORTER_OTLP_TRACES_PROTOCOL > OTEL_EXPORTER_OTLP_PROTOCOL > http/protobuf。
  * grpc 不支持（需要 @grpc/grpc-js 且端口语义不同），遇到时记入 warnings 并降级到 http/protobuf，
@@ -139,12 +177,19 @@ function resolveOtlpProtocol(opt: OtlpProtocol | undefined, env: NodeJS.ProcessE
 export function resolveConfig(opts: AgentObsOptions = {}, env: NodeJS.ProcessEnv = process.env): ResolvedConfig {
 	const endpoint = normalizeEndpoint(opts.endpoint ?? env.CLS_ENDPOINT ?? "");
 	const topicId = opts.topicId ?? env.CLS_TOPIC_ID ?? "";
+	// API Key 原样放进请求头：空白、控制字符或全角/智能引号等非 ASCII 字符会让每次请求失败，因此启动时就判为配置错误，
+	// 且不静默回退到 secretId/uin（否则用户以为在用 API Key）
+	const rawApiKey = (opts.apiKey ?? env.CLS_API_KEY ?? "").trim();
+	const hasApiKey = rawApiKey !== "";
+	const apiKeyValid = /^[\x21-\x7e]+$/.test(rawApiKey);
+	const apiKey = apiKeyValid ? rawApiKey : "";
 	const secretId = opts.secretId ?? env.CLS_SECRET_ID ?? "";
 	const secretKey = opts.secretKey ?? env.CLS_SECRET_KEY ?? "";
 	const uin = opts.uin ?? env.CLS_UIN ?? "";
 	const hasStrong = secretId !== "" && secretKey !== "";
 	const hasWeak = uin !== "" && /^\d+$/.test(uin);
-	const clsComplete = endpoint !== "" && topicId !== "" && (hasStrong || hasWeak);
+	const hasAuth = hasApiKey ? apiKeyValid : hasStrong || hasWeak;
+	const clsComplete = endpoint !== "" && topicId !== "" && hasAuth;
 
 	// 选择顺序：显式 options > AGENTOBS_EXPORTER > OTEL_TRACES_EXPORTER（OTel 标准变量）> CLS 配置齐全则 cls > none
 	const pick = (raw: string | undefined): ExporterKind | undefined => {
@@ -158,10 +203,18 @@ export function resolveConfig(opts: AgentObsOptions = {}, env: NodeJS.ProcessEnv
 	if (exporter === "cls" && !clsComplete) {
 		if (!endpoint) missing.push("CLS_ENDPOINT");
 		if (!topicId) missing.push("CLS_TOPIC_ID");
-		if (!hasStrong && !hasWeak) missing.push(uin ? "CLS_UIN (must be digits only)" : "CLS_SECRET_ID + CLS_SECRET_KEY (or CLS_UIN)");
+		if (!hasAuth) {
+			if (hasApiKey) missing.push(API_KEY_INVALID);
+			else missing.push(uin ? "CLS_UIN (must be digits only)" : "CLS_API_KEY (or CLS_SECRET_ID + CLS_SECRET_KEY, or CLS_UIN)");
+		}
 		exporter = "none";
 	}
 	const warnings: string[] = [];
+	let otlpHeaders = opts.otlpHeaders;
+	if (exporter === "otlp" && hasApiKey) {
+		if (apiKeyValid) otlpHeaders = clsOtlpHeaders(apiKey, topicId, opts, env, warnings);
+		else warnings.push(`${API_KEY_INVALID}, not sent with OTLP`);
+	}
 
 	// 内容采集默认开启（与 dsh 版一致），可用 OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false 关闭
 	const captureEnv = envBool(env, "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT");
@@ -171,11 +224,12 @@ export function resolveConfig(opts: AgentObsOptions = {}, env: NodeJS.ProcessEnv
 		exporter,
 		otlpProtocol: resolveOtlpProtocol(opts.otlpProtocol, env, warnings, exporter),
 		otlpEndpoint: opts.otlpEndpoint,
-		otlpHeaders: opts.otlpHeaders,
+		otlpHeaders,
 		otlpTimeoutMs: opts.otlpTimeoutMs,
 		otlpCompression: opts.otlpCompression,
 		endpoint,
 		topicId,
+		apiKey,
 		secretId,
 		secretKey,
 		uin,

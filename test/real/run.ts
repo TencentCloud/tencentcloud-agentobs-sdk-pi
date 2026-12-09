@@ -5,6 +5,8 @@
 //   → 通过 CLS 云 API SearchLog 回查，校验 span 树完整性与关键属性。
 // LLM：配置 REAL_LLM_* 时走真实模型；否则用本进程内的 OpenAI 兼容 mock（可脚本化重试/工具报错等场景）。
 // 可选：配置 REAL_OTLP_ENDPOINT 时追加一个 OTLP 通道用例，同样回查 CLS。
+// 鉴权：配置 CLS_API_KEY 时两条通道都只用 API Key 上报（子进程环境里去掉 secret，OTLP 鉴权头交给扩展自动补），
+// CLS_SECRET_ID / CLS_SECRET_KEY 仍然必需，但只用于云 API 回查。
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -65,6 +67,7 @@ const CLS = {
 	secretId: requireEnv("CLS_SECRET_ID"),
 	secretKey: requireEnv("CLS_SECRET_KEY"),
 };
+const API_KEY = process.env.CLS_API_KEY?.trim() || "";
 const region = process.env.CLS_REGION?.trim() || regionFromEndpoint(CLS.endpoint);
 if (!region) fail(`cannot infer region from CLS_ENDPOINT=${CLS.endpoint}, set CLS_REGION`);
 const api = new ClsApi({ secretId: CLS.secretId, secretKey: CLS.secretKey, token: process.env.CLS_TOKEN, region, host: process.env.CLS_API_HOST });
@@ -99,7 +102,9 @@ const OTLP = (() => {
 	const host = CLS.endpoint.replace(/^https?:\/\//i, "").split(/[/:]/)[0] ?? "";
 	// 仅允许 CLS 官方接入域名，避免把凭据发往任意 host
 	if (!/\.cls\.tencent(cs|yun)\.com$/i.test(host)) return undefined;
-	return { endpoint: `https://${host}/v1/traces`, headers: `Authorization=Basic ${basicAuth},topic_id=${CLS.topicId}`, topicId: CLS.topicId, via: "cls" as const };
+	// API Key 模式不传鉴权头，验证扩展自动补 x-cls-apikey / topic_id
+	const headers = API_KEY ? "" : `Authorization=Basic ${basicAuth},topic_id=${CLS.topicId}`;
+	return { endpoint: `https://${host}/v1/traces`, headers, topicId: CLS.topicId, via: "cls" as const };
 })();
 
 // ── 工具函数 ────────────────────────────────────────────────
@@ -124,7 +129,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** 与 CLS 无关的敏感信息不应出现在日志里：输出 pi stderr 前做一次脱敏 */
 function redact(s: string): string {
 	let out = s;
-	for (const v of [CLS.secretKey, CLS.secretId, basicAuth, process.env.REAL_LLM_API_KEY, process.env.CLS_TOKEN]) if (v && v.length >= 6) out = out.split(v).join("***");
+	for (const v of [CLS.secretKey, CLS.secretId, basicAuth, API_KEY, process.env.REAL_LLM_API_KEY, process.env.CLS_TOKEN]) if (v && v.length >= 6) out = out.split(v).join("***");
 	return out;
 }
 
@@ -259,7 +264,7 @@ console.log(`━━━━ 真实验证环境  run=${runId}`);
 console.log(`  pi CLI      : ${path.relative(ROOT, PI_CLI)}`);
 console.log(`  agentDir    : ${path.relative(ROOT, agentDir)}  (隔离，不触碰 ~/.pi)`);
 console.log(`  安装方式    : ${INSTALL}`);
-console.log(`  CLS         : ${CLS.endpoint}  topic=${mask(CLS.topicId)}  region=${region}  secretId=${mask(CLS.secretId)}`);
+console.log(`  CLS         : ${CLS.endpoint}  topic=${mask(CLS.topicId)}  region=${region}  ${API_KEY ? `上报鉴权=apikey(${mask(API_KEY)})  回查` : ""}secretId=${mask(CLS.secretId)}`);
 console.log(`  LLM         : ${REAL_LLM ? `real ${REAL_LLM.api} ${new URL(REAL_LLM.baseUrl).host} model=${REAL_LLM.model}` : "mock (本进程内 OpenAI 兼容服务)"}`);
 if (OTLP) console.log(`  OTLP        : ${OTLP.via === "cls" ? "CLS 自带 OTLP/HTTP 接入点" : "自定义后端"} ${new URL(OTLP.endpoint).host}${new URL(OTLP.endpoint).pathname}  回查 topic=${mask(OTLP.topicId)}`);
 
@@ -276,6 +281,8 @@ try {
 }
 
 const piEnvBase: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0" };
+// API Key 模式：pi 进程拿不到 secret，上报只能走 API Key
+if (API_KEY) for (const k of ["CLS_SECRET_ID", "CLS_SECRET_KEY", "CLS_UIN", "CLS_TOKEN"]) delete piEnvBase[k];
 const extArgs: string[] = [];
 if (INSTALL === "pack") {
 	const r = await run("npm", ["pack", "--pack-destination", base, "--silent"], { cwd: ROOT });
@@ -350,7 +357,7 @@ for (const c of CASES) {
 	};
 	if (c.exporter === "otlp" && OTLP) {
 		env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = OTLP.endpoint;
-		env.OTEL_EXPORTER_OTLP_TRACES_HEADERS = OTLP.headers;
+		if (OTLP.headers) env.OTEL_EXPORTER_OTLP_TRACES_HEADERS = OTLP.headers;
 		env.OTEL_SERVICE_NAME = serviceName;
 	}
 	const args = [PI_CLI, ...extArgs, "-p", "--no-session", "--model", modelRef, "--thinking", "off", "--tools", "read", "-ns", "-np", "--no-themes", "-nc", "--no-mcp", "--", c.prompt];
@@ -402,6 +409,7 @@ for (const r of runs) {
 	};
 	check("pi 进程退出码 0", r.res.code === 0, `exit=${r.res.code}`);
 	check("扩展已被 pi 加载（exporter 已启动）", r.loaded);
+	if (API_KEY && c.exporter === "cls") check("CLS 直传走 API Key 鉴权（auth=apikey）", /cls exporter → .* auth=apikey/.test(r.res.stderr));
 	check("扩展无告警", r.warnings.length === 0, r.warnings.slice(0, 3).map(redact).join(" | "));
 	check(`${c.exporter.toUpperCase()} 上报统计 failed=0 dropped=0`, !!r.stats && r.stats.failed === 0 && r.stats.dropped === 0, r.stats ? `sent=${r.stats.sent}` : "未捕获到 debug 统计行");
 

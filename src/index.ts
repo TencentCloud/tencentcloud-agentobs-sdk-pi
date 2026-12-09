@@ -5,6 +5,7 @@
  *  1. 作为 Pi 扩展自动加载（pi install / ~/.pi/agent/extensions / settings.json），入口 ./extension
  *  2. SDK 内嵌：new DefaultResourceLoader({ extensionFactories: [createAgentObsExtension({...})] })
  */
+import { createHash } from "node:crypto";
 import { type AgentObsOptions, type ResolvedConfig, resolveConfig } from "./config.ts";
 import { createExporter, type Logger, type SpanExporter, stderrLogger } from "./exporters.ts";
 import { type MinimalCtx, PiTracer } from "./tracer.ts";
@@ -43,12 +44,15 @@ function globalState(): GlobalState {
 	return g[GLOBAL_KEY];
 }
 
+/** 凭据（API Key、OTLP 鉴权头）只以摘要进入共享键，避免明文出现在任何可能被打印的结构里 */
+const digest = (v: string) => createHash("sha256").update(v).digest("hex").slice(0, 16);
+
 function exporterKey(c: ResolvedConfig): string {
 	switch (c.exporter) {
 		case "cls":
-			return `cls|${c.endpoint}|${c.topicId}|${c.secretId || `uin:${c.uin}`}`;
+			return `cls|${c.endpoint}|${c.topicId}|${c.apiKey ? `apikey:${digest(c.apiKey)}` : c.secretId || `uin:${c.uin}`}`;
 		case "otlp":
-			return `otlp|${c.otlpProtocol}|${c.otlpEndpoint ?? "env"}|${JSON.stringify(c.otlpHeaders ?? null)}|${c.serviceName}`;
+			return `otlp|${c.otlpProtocol}|${c.otlpEndpoint ?? "env"}|${digest(JSON.stringify(c.otlpHeaders ?? null))}|${c.serviceName}`;
 		case "console":
 			return `console|${c.consoleFile}`;
 		default:

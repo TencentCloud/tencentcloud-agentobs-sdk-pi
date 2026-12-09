@@ -38,6 +38,7 @@ const CLS = {
 	secretId: requireEnv("CLS_SECRET_ID"),
 	secretKey: requireEnv("CLS_SECRET_KEY"),
 };
+const API_KEY = process.env.CLS_API_KEY?.trim() || "";
 const region = process.env.CLS_REGION?.trim() || regionFromEndpoint(CLS.endpoint);
 if (!region) fail(`cannot infer region from CLS_ENDPOINT=${CLS.endpoint}, set CLS_REGION`);
 const api = new ClsApi({ secretId: CLS.secretId, secretKey: CLS.secretKey, token: process.env.CLS_TOKEN, region, host: process.env.CLS_API_HOST });
@@ -53,7 +54,7 @@ const WAIT_MS = Number(process.env.AGENTOBS_WAIT_SEC ?? "120") * 1000;
 
 console.log(`━━━━ SDK 内嵌模式验证  run=${runId}`);
 console.log(`  接入方式    : DefaultResourceLoader({ extensionFactories: [createAgentObsExtension(...)] })（同进程，无子进程）`);
-console.log(`  CLS         : ${CLS.endpoint}  topic=${mask(CLS.topicId)}  region=${region}  service=${serviceName}`);
+console.log(`  CLS         : ${CLS.endpoint}  topic=${mask(CLS.topicId)}  region=${region}  service=${serviceName}  auth=${API_KEY ? `apikey(${mask(API_KEY)})` : "secret"}`);
 console.log(`  LLM         : ${REAL_LLM ? `real ${REAL_LLM.api} ${new URL(REAL_LLM.baseUrl).host} model=${REAL_LLM.model}` : "mock (本进程内 OpenAI 兼容服务)"}`);
 
 try {
@@ -69,8 +70,8 @@ const options = {
 	exporter: "cls" as const,
 	endpoint: CLS.endpoint,
 	topicId: CLS.topicId,
-	secretId: CLS.secretId,
-	secretKey: CLS.secretKey,
+	// 配置 CLS_API_KEY 时只用 API Key 上报，secret 仅用于回查
+	...(API_KEY ? { apiKey: API_KEY } : { secretId: CLS.secretId, secretKey: CLS.secretKey }),
 	serviceName,
 	resourceAttributes: { "agentobs.verify.run": runId, "agentobs.verify.mode": "sdk-harness" },
 	propagateTraceparent: true,
