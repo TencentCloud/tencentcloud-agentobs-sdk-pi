@@ -7,6 +7,7 @@
  */
 import { appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { API_KEY_PLACEHOLDER_UIN, useApiKeyAuth } from "./cls-apikey.ts";
 import type { ResolvedConfig } from "./config.ts";
 import { OtlpExporter } from "./otlp.ts";
 import { type CLSSpan, getLocalIp } from "./span.ts";
@@ -78,18 +79,24 @@ export class ClsExporter implements SpanExporter {
 		// CLS SDK 是 CJS；仅在选择 cls 导出器时才加载（console/none 模式不依赖 protobufjs）
 		const require = createRequire(import.meta.url);
 		this.sdk = require("tencentcloud-cls-sdk-js");
+		// API Key 优先：SDK 构造时只给占位 UIN，随后替换发送步骤（见 cls-apikey.ts）
+		const { apiKey } = config;
 		this.client = new this.sdk.AsyncClient({
 			endpoint: config.endpoint,
-			secretId: config.secretId,
-			secretKey: config.secretKey,
-			uin: config.uin,
+			secretId: apiKey ? "" : config.secretId,
+			secretKey: apiKey ? "" : config.secretKey,
+			uin: apiKey ? API_KEY_PLACEHOLDER_UIN : config.uin,
 			user_agent: `agentobs-pi-${VERSION}`,
 			sourceIp: getLocalIp(),
 			retry_times: config.retryTimes,
 		});
+		if (apiKey) useApiKeyAuth(this.client, apiKey);
 		this.timer = setInterval(() => void this.flush(), config.flushIntervalMs);
 		this.timer.unref();
-		if (config.debug) this.logger.info(`[agentobs-pi] cls exporter → ${config.endpoint} topic=${config.topicId.slice(0, 8)}...`);
+		if (config.debug) {
+			const auth = apiKey ? "apikey" : config.secretId ? "secret" : "uin";
+			this.logger.info(`[agentobs-pi] cls exporter → ${config.endpoint} topic=${config.topicId.slice(0, 8)}... auth=${auth}`);
+		}
 	}
 
 	export(span: CLSSpan): void {
@@ -138,7 +145,13 @@ export class ClsExporter implements SpanExporter {
 				this.sent += batch.length;
 			} catch (err: any) {
 				this.failed += batch.length;
-				this.logger.warn(`[agentobs-pi] upload failed (${err?.code ?? err?.statusCode ?? "unknown"}), ${batch.length} spans lost: ${err?.message ?? err}`);
+				const message = String(err?.message ?? err);
+				// SDK 的异常不带状态码字段，只出现在 message 里：
+				// "send log failed with HTTP 401. topic=..." 或重试耗尽后的 "... error: Request failed with status code 403"
+				const status = err?.statusCode ?? Number(/\b(?:HTTP|status code) (\d{3})\b/.exec(message)?.[1] ?? 0);
+				// 401/403 不会自愈，提示检查凭证而不是数据
+				const hint = status === 401 || status === 403 ? " — CLS rejected the credentials, check CLS_API_KEY / secrets" : "";
+				this.logger.warn(`[agentobs-pi] upload failed (${status || err?.code || "unknown"}${hint}), ${batch.length} spans lost: ${message}`);
 			}
 		}
 	}
@@ -155,7 +168,12 @@ export class ClsExporter implements SpanExporter {
 			item.setTime(startNs > 0n ? Number(startNs / 1_000_000_000n) : Math.floor(Date.now() / 1000));
 			group.addLogs(item);
 		}
-		await this.client.PutLogs(new PutLogsRequest(this.config.topicId, group));
+		const res = await this.client.PutLogs(new PutLogsRequest(this.config.topicId, group));
+		// PutLogs 遇到 404 / 413 直接返回响应而不抛错，不检查的话丢失的批次会被计为已发送
+		const status = res?.getHttpStatusCode?.();
+		if (status !== undefined && status !== 200) {
+			throw Object.assign(new Error(`send log failed with HTTP ${status}. topic=${this.config.topicId}`), { statusCode: status });
+		}
 	}
 }
 
