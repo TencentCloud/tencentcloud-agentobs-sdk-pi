@@ -10,8 +10,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { Agent } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
+import { type Model, Type } from "@earendil-works/pi-ai";
 import { instrumentAgent } from "../../dist/agent-core.js";
 import { type CLSSpan, MemoryExporter, resolveConfig, type SpanExporter, sharedExporter } from "../../dist/index.js";
 import { MockLLM } from "../e2e/mock-server.ts";
@@ -54,7 +55,7 @@ const baseUrl = (useReal ? realBaseUrl! : mock!.url).replace(/\/+$/, "");
 const modelId = useReal ? realModel! : "mock-gpt";
 const apiKey = useReal ? realApiKey! : "sk-mock";
 
-const model = {
+const model: Model<"openai-completions"> = {
 	id: modelId,
 	name: modelId,
 	api: "openai-completions",
@@ -65,38 +66,37 @@ const model = {
 	reasoning: false,
 	contextWindow: 128_000,
 	maxTokens: 4096,
-} as any;
+};
 
 // ── 3. 真实工具：读沙箱内的文件（禁止越界）────────────────────────────────────
 const baseAbs = path.resolve(sandbox) + path.sep;
-const readFileTool = {
+const readFileTool: AgentTool = {
 	name: "read_file",
 	label: "Read File",
 	description: "Read a UTF-8 text file from the sandbox directory",
-	parameters: {
-		type: "object",
-		properties: { path: { type: "string", description: "relative path inside the sandbox" } },
-		required: ["path"],
-		additionalProperties: false,
-	},
-	execute: async (_toolCallId: string, params: { path?: string }) => {
-		const rel = String(params?.path ?? "").trim();
+	parameters: Type.Object({
+		path: Type.String({ description: "relative path inside the sandbox" }),
+	}),
+	execute: async (_toolCallId: string, rawArgs: unknown) => {
+		const params = (rawArgs ?? {}) as { path?: string };
+		const rel = String(params.path ?? "").trim();
 		if (!rel || rel.includes("\0")) throw new Error("invalid path");
 		const abs = path.resolve(sandbox, rel);
 		if (!abs.startsWith(baseAbs)) throw new Error(`path escapes sandbox: ${rel}`);
 		if (!fs.existsSync(abs)) throw new Error(`file not found: ${rel}`);
 		return { content: [{ type: "text", text: fs.readFileSync(abs, "utf8") }] };
 	},
-} as any;
+};
 
 // ── 4. 组装 Agent 并挂载可观测 ────────────────────────────────────────────────
+const streamFn: StreamFn = (m, context, options) => streamSimple(m, context, { ...options, apiKey });
 const agent = new Agent({
 	initialState: {
 		systemPrompt: "You are a concise assistant. Use read_file when you need file content.",
 		model,
 		tools: [readFileTool],
 	},
-	streamFn: (m: any, context: any, options: any) => streamSimple(m, context, { ...options, apiKey }),
+	streamFn,
 });
 
 const memory = new MemoryExporter();
@@ -159,11 +159,6 @@ console.log(
 console.log(`  结论: ${problems.length === 0 ? "结构 OK" : `异常 → ${problems.join("；")}`}`);
 
 // ── 6. 可选：真实 CLS 回查 ───────────────────────────────────────────────────
-if (wantVerify) await verifyInCls(spans);
-await obs.shutdown();
-if (mock) await mock.stop();
-process.exit(problems.length === 0 ? 0 : 1);
-
 async function verifyInCls(sent: CLSSpan[]): Promise<void> {
 	const endpoint = process.env.CLS_ENDPOINT?.trim();
 	const topicId = process.env.CLS_TOPIC_ID?.trim();
@@ -208,3 +203,8 @@ async function verifyInCls(sent: CLSSpan[]): Promise<void> {
 	console.log(`  期望 ${sent.length} 条，查到 ${rows.length} 条  种类=${JSON.stringify(kinds)}`);
 	console.log(`  ${rows.length >= sent.length ? "回查通过" : "未查全（CLS 入库有秒级延迟，可稍后重跑 --verify）"}`);
 }
+
+if (wantVerify) await verifyInCls(spans);
+await obs.shutdown();
+if (mock) await mock.stop();
+process.exit(problems.length === 0 ? 0 : 1);
