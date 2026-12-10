@@ -1,13 +1,16 @@
 // 裸 @earendil-works/pi-agent-core 接入：真实 Agent + 脚本化 provider（不发网络请求），
-// 断言 instrumentAgent(agent) 产出的 5 层 span 结构与 Pi 扩展版一致，并覆盖 tool / 并行 tool /
-// blocked tool / provider 错误 / abort / continue / detach 这些 agent-core 特有的路径。
+// 断言 instrumentAgent(agent) 产出的 5 层 span 结构与 Pi 扩展版一致，并覆盖 agent-core 特有的路径：
+// steering / followUp+continue / 工具抛错 / 并行部分失败 / blocked tool / provider 错误 / abort /
+// captureContent / 截断 / 消息对象与图片 / traceparent / enabled / detach。
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { Agent } from "@earendil-works/pi-agent-core";
-import { instrumentAgent } from "../../dist/agent-core.js";
+import { Agent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
+import { Type } from "@earendil-works/pi-ai";
+import { type AgentCoreLike, instrumentAgent } from "../../dist/agent-core.js";
 import { MemoryExporter, type CLSSpan } from "../../dist/index.js";
 
-const MODEL = {
+const MODEL: Model<"openai-completions"> = {
 	id: "mock-model",
 	name: "Mock Model",
 	api: "openai-completions",
@@ -15,9 +18,12 @@ const MODEL = {
 	baseUrl: "http://127.0.0.1:9",
 	input: ["text"],
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-} as any;
+	reasoning: false,
+	contextWindow: 128_000,
+	maxTokens: 4096,
+};
 
-function assistant(overrides: Record<string, unknown> = {}): any {
+function assistant(overrides: Record<string, unknown> = {}): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "text", text: "hello" }],
@@ -28,64 +34,74 @@ function assistant(overrides: Record<string, unknown> = {}): any {
 		stopReason: "stop",
 		timestamp: Date.now(),
 		...overrides,
-	};
+	} as AssistantMessage;
 }
+
+const toolUse = (calls: Array<{ id: string; name: string; args: Record<string, unknown> }>): AssistantMessage =>
+	assistant({
+		stopReason: "toolUse",
+		content: calls.map((c) => ({ type: "toolCall", id: c.id, name: c.name, arguments: c.args })),
+	});
 
 interface Reply {
 	status?: number;
 	headers?: Record<string, string>;
-	message: any;
+	message: AssistantMessage;
 }
 
 /** 模拟 pi-ai provider：先回调 onPayload/onResponse，再吐 start + text_delta，最后靠 result() 收尾 */
-function providerStream(replies: Reply[]) {
+function providerStream(replies: Reply[]): StreamFn {
 	let i = 0;
-	return (model: any, _context: any, options: any) => {
+	return (model, _context, options) => {
 		const reply = replies[Math.min(i++, replies.length - 1)];
 		const gen = (async function* () {
 			await options?.onPayload?.({ max_tokens: 256, temperature: 0.3 }, model);
 			await options?.onResponse?.({ status: reply.status ?? 200, headers: reply.headers ?? {} }, model);
-			yield { type: "start", partial: { ...reply.message } };
-			yield { type: "text_delta", contentIndex: 0, delta: "hel", partial: { ...reply.message } };
+			yield { type: "start", partial: { ...reply.message } } as AssistantMessageEvent;
+			yield { type: "text_delta", contentIndex: 0, delta: "hel", partial: { ...reply.message } } as AssistantMessageEvent;
 		})();
-		return Object.assign(gen, { result: async () => reply.message });
+		return Object.assign(gen, { result: async () => reply.message }) as unknown as AssistantMessageEventStream;
 	};
 }
 
 /** provider 一直不返回，等着被 abort */
-function hangingStream() {
-	return (model: any, _context: any, options: any) => {
+function hangingStream(): StreamFn {
+	return (model, _context, options) => {
 		const gen = (async function* () {
 			await options?.onPayload?.({}, model);
 			await new Promise<void>((_resolve, reject) => {
-				const signal: AbortSignal | undefined = options?.signal;
+				const signal = options?.signal;
 				if (!signal) return;
 				if (signal.aborted) return reject(new Error("aborted"));
 				signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
 			});
 		})();
-		return Object.assign(gen, { result: async () => assistant({ stopReason: "aborted" }) });
+		return Object.assign(gen, { result: async () => assistant({ stopReason: "aborted" }) }) as unknown as AssistantMessageEventStream;
 	};
 }
 
-const readTool = (name = "read_file") =>
+const readTool = (name = "read_file"): AgentTool =>
 	({
 		name,
 		label: name,
 		description: `run ${name}`,
-		parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
-		execute: async (_id: string, params: any) => ({ content: [{ type: "text", text: `content:${params.path}` }] }),
-	}) as any;
+		parameters: Type.Object({ path: Type.String() }),
+		execute: async (_id: string, args: unknown) => {
+			const params = args as { path?: string };
+			return { content: [{ type: "text", text: `content:${params.path}` }] };
+		},
+	}) as AgentTool;
 
-function setup(streamFn: any, tools: any[] = []) {
+function setup(streamFn: StreamFn, tools: AgentTool[] = [], options: Record<string, unknown> = {}) {
 	const mem = new MemoryExporter();
 	const agent = new Agent({ initialState: { systemPrompt: "you are a test agent", model: MODEL, tools }, streamFn });
-	const handle = instrumentAgent(agent as any, { spanExporter: mem, serviceName: "agent-core-test" });
+	const handle = instrumentAgent(agent as unknown as AgentCoreLike, { spanExporter: mem, serviceName: "agent-core-test", ...options });
 	return { agent, mem, handle };
 }
 
 const of = (mem: MemoryExporter, kind: CLSSpan["spanKind"]): CLSSpan[] => mem.spans.filter((s) => s.spanKind === kind);
 const attr = (span: CLSSpan, key: string): unknown => span.attribute[key];
+const str = (span: CLSSpan, key: string): string => String(span.attribute[key] ?? "");
 
 describe("agent-core adapter", () => {
 	test("单轮：5 层结构与 CHAT 关键属性", async () => {
@@ -114,7 +130,7 @@ describe("agent-core adapter", () => {
 		assert.equal(attr(chat, "gen_ai.request.max_tokens"), 256);
 		assert.equal(attr(chat, "gen_ai.request.temperature"), 0.3);
 		assert.ok(Number(attr(chat, "gen_ai.response.time_to_first_token_ms")) >= 0);
-		assert.match(String(attr(chat, "gen_ai.input.messages")), /hello there/);
+		assert.match(str(chat, "gen_ai.input.messages"), /hello there/);
 
 		// 宿主标识
 		assert.equal(attr(agentSpan, "gen_ai.agent.type"), "pi-agent-core");
@@ -123,34 +139,26 @@ describe("agent-core adapter", () => {
 	});
 
 	test("工具：STEP 数 = 轮数，TOOL 挂在所属 STEP 下", async () => {
-		const toolUse = assistant({
-			stopReason: "toolUse",
-			content: [
-				{ type: "toolCall", id: "call_1", name: "read_file", arguments: { path: "a.txt" } },
-				{ type: "toolCall", id: "call_2", name: "read_file", arguments: { path: "b.txt" } },
-			],
-		});
-		const { agent, mem } = setup(providerStream([{ message: toolUse }, { message: assistant() }]), [readTool()]);
+		const { agent, mem } = setup(providerStream([
+			{ message: toolUse([{ id: "call_1", name: "read_file", args: { path: "a.txt" } }, { id: "call_2", name: "read_file", args: { path: "b.txt" } }]) },
+			{ message: assistant() },
+		]), [readTool()]);
 		await agent.prompt("read both");
 
 		const steps = of(mem, "step");
 		const tools = of(mem, "tool");
 		assert.equal(steps.length, 2);
 		assert.equal(tools.length, 2);
-		assert.deepEqual(
-			tools.map((t) => attr(t, "gen_ai.tool.call.id")).sort(),
-			["call_1", "call_2"],
-		);
+		assert.deepEqual(tools.map((t) => str(t, "gen_ai.tool.call.id")).sort(), ["call_1", "call_2"]);
 		for (const tool of tools) assert.equal(tool.parentSpanID, steps[0].spanID);
 		assert.equal(tools[0].statusCode, "OK");
-		assert.match(String(attr(tools[0], "gen_ai.tool.call.arguments")), /\.txt/);
+		assert.match(str(tools[0], "gen_ai.tool.call.arguments"), /\.txt/);
 		assert.equal(attr(of(mem, "agent")[0], "pi.tool.calls"), 2);
 		assert.equal(of(mem, "chat").length, 2);
 	});
 
 	test("beforeToolCall 拦截：TOOL 记为失败但不会漏关", async () => {
-		const toolUse = assistant({ stopReason: "toolUse", content: [{ type: "toolCall", id: "call_x", name: "read_file", arguments: { path: "a.txt" } }] });
-		const { agent, mem } = setup(providerStream([{ message: toolUse }, { message: assistant() }]), [readTool()]);
+		const { agent, mem } = setup(providerStream([{ message: toolUse([{ id: "call_x", name: "read_file", args: { path: "a.txt" } }]) }, { message: assistant() }]), [readTool()]);
 		agent.beforeToolCall = async () => ({ block: true, reason: "denied by policy" });
 		await agent.prompt("try");
 
@@ -161,14 +169,39 @@ describe("agent-core adapter", () => {
 		assert.equal(attr(of(mem, "agent")[0], "pi.tool.errors"), 1);
 	});
 
+	test("工具抛错：并行时只影响出错的那个，ENTRY 仍成功", async () => {
+		const badTool: AgentTool = {
+			...readTool("bad"),
+			execute: async () => {
+				throw new Error("disk full");
+			},
+		} as AgentTool;
+		const { agent, mem } = setup(providerStream([
+			{ message: toolUse([{ id: "c_ok", name: "read_file", args: { path: "a.txt" } }, { id: "c_bad", name: "bad", args: { path: "b.txt" } }]) },
+			{ message: assistant() },
+		]), [readTool(), badTool]);
+		await agent.prompt("go");
+
+		const tools = of(mem, "tool");
+		assert.equal(tools.length, 2);
+		const bad = tools.find((t) => str(t, "gen_ai.tool.call.id") === "c_bad");
+		const ok = tools.find((t) => str(t, "gen_ai.tool.call.id") === "c_ok");
+		assert.ok(bad && ok);
+		assert.equal(bad.statusCode, "ERROR");
+		assert.equal(attr(bad, "error.type"), "ToolError");
+		assert.equal(ok.statusCode, "OK");
+		assert.equal(of(mem, "entry")[0].statusCode, "OK");
+		assert.equal(attr(of(mem, "agent")[0], "pi.tool.errors"), 1);
+	});
+
 	test("provider 报错：状态码来自 onResponse，ENTRY 记 ERROR", async () => {
-		const failing = (model: any, _context: any, options: any) => {
+		const failing: StreamFn = (model, _context, options) => {
 			const gen = (async function* () {
 				await options?.onPayload?.({}, model);
 				await options?.onResponse?.({ status: 429, headers: { "x-request-id": "req_429" } }, model);
 				throw new Error("429 Too Many Requests");
 			})();
-			return Object.assign(gen, { result: async () => assistant({ stopReason: "error", errorMessage: "429 Too Many Requests" }) });
+			return Object.assign(gen, { result: async () => assistant({ stopReason: "error", errorMessage: "429 Too Many Requests" }) }) as unknown as AssistantMessageEventStream;
 		};
 		const { agent, mem } = setup(failing);
 		await agent.prompt("boom");
@@ -182,6 +215,22 @@ describe("agent-core adapter", () => {
 		assert.equal(attr(entry, "error.type"), "ERROR");
 	});
 
+	test("无 onResponse 的 HTTP 错误：状态码从 errorMessage 前缀解析", async () => {
+		const failing: StreamFn = () => {
+			const gen = (async function* () {
+				throw new Error("503 Service Unavailable");
+			})();
+			return Object.assign(gen, { result: async () => assistant({ stopReason: "error", errorMessage: "503 Service Unavailable" }) }) as unknown as AssistantMessageEventStream;
+		};
+		const { agent, mem } = setup(failing);
+		await agent.prompt("boom");
+
+		const [chat] = of(mem, "chat");
+		assert.equal(chat.statusCode, "ERROR");
+		assert.equal(attr(chat, "http.response.status_code"), 503);
+		assert.equal(of(mem, "entry")[0].statusCode, "ERROR");
+	});
+
 	test("abort：CHAT 标 aborted，ENTRY 记 ABORTED", async () => {
 		const { agent, mem } = setup(hangingStream());
 		const running = agent.prompt("hang");
@@ -192,8 +241,38 @@ describe("agent-core adapter", () => {
 		const [entry] = of(mem, "entry");
 		assert.equal(entry.statusCode, "ERROR");
 		assert.equal(attr(entry, "error.type"), "ABORTED");
-		const [chat] = of(mem, "chat");
-		assert.equal(chat.statusCode, "ERROR");
+		assert.equal(of(mem, "chat")[0].statusCode, "ERROR");
+	});
+
+	test("steering：同一 ENTRY 内追加一轮，只多一个 STEP", async () => {
+		const holder: { agent?: { steer(message: unknown): void } } = {};
+		const steeredTool: AgentTool = {
+			...readTool(),
+			execute: async (_id: string, args: unknown) => {
+				holder.agent?.steer({ role: "user", content: "再加一句", timestamp: Date.now() });
+				const params = args as { path?: string };
+				return { content: [{ type: "text", text: `content:${params.path}` }] };
+			},
+		} as AgentTool;
+		const { agent, mem } = setup(providerStream([{ message: toolUse([{ id: "c1", name: "read_file", args: { path: "a.txt" } }]) }, { message: assistant() }]), [steeredTool]);
+		holder.agent = agent;
+		await agent.prompt("go");
+
+		assert.equal(of(mem, "entry").length, 1);
+		assert.equal(of(mem, "step").length, 2);
+		assert.equal(of(mem, "chat").length, 2);
+	});
+
+	test("followUp + continue：开启新 run，新 ENTRY 与新 trace", async () => {
+		const { agent, mem } = setup(providerStream([{ message: assistant() }]));
+		await agent.prompt("one");
+		agent.followUp({ role: "user", content: "two", timestamp: Date.now() });
+		await agent.continue();
+
+		const entries = of(mem, "entry");
+		assert.equal(entries.length, 2);
+		assert.notEqual(entries[0].traceID, entries[1].traceID);
+		assert.equal(of(mem, "agent").length, 2);
 	});
 
 	test("sessionId 未设置时自生成，多轮共用同一 session", async () => {
@@ -206,19 +285,85 @@ describe("agent-core adapter", () => {
 		assert.equal(entries.length, 2);
 		assert.ok(entries[0].sessionID);
 		assert.equal(entries[0].sessionID, entries[1].sessionID);
-		assert.notEqual(entries[0].spanID, entries[1].spanID);
+		assert.notEqual(entries[0].traceID, entries[1].traceID);
 	});
 
-	test("detach：还原宿主方法，不再产生 span", async () => {
+	test("captureContent=false：只上报结构与用量，不含消息与工具参数", async () => {
+		const { agent, mem } = setup(providerStream([
+			{ message: toolUse([{ id: "c1", name: "read_file", args: { path: "a.txt" } }]) },
+			{ message: assistant() },
+		]), [readTool()], { captureContent: false });
+		await agent.prompt("secret prompt");
+
+		for (const span of mem.spans) {
+			for (const key of ["gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result", "gen_ai.system_instructions", "gen_ai.tool.definitions"]) {
+				assert.equal(attr(span, key), undefined, `${span.spanKind} 不应包含 ${key}`);
+			}
+		}
+		assert.equal(attr(of(mem, "chat")[0], "gen_ai.usage.output_tokens"), 5);
+		// usage 只挂在 agent span 上（entry 只带结构，与 README 的属性表一致）
+		assert.equal(attr(of(mem, "agent")[0], "gen_ai.usage.output_tokens"), 10);
+		assert.equal(attr(of(mem, "agent")[0], "pi.llm.calls"), 2);
+	});
+
+	test("contentMaxChars：内容属性按上限截断", async () => {
+		const { agent, mem } = setup(providerStream([{ message: assistant() }]), [], { contentMaxChars: 40 });
+		await agent.prompt("x".repeat(200));
+
+		const input = str(of(mem, "entry")[0], "gen_ai.input.messages");
+		assert.match(input, /\[truncated\]$/);
+		assert.ok(input.length < 64, `截断后长度 ${input.length}`);
+	});
+
+	test("prompt(消息对象 + 图片)：采集文本与图片元信息，不上传 base64", async () => {
+		const { agent, mem } = setup(providerStream([{ message: assistant() }]));
+		await agent.prompt({
+			role: "user",
+			content: [
+				{ type: "text", text: "look at this" },
+				{ type: "image", data: "aGVsbG8=", mimeType: "image/png" },
+			],
+			timestamp: Date.now(),
+		});
+
+		const input = str(of(mem, "chat")[0], "gen_ai.input.messages");
+		assert.match(input, /look at this/);
+		assert.match(input, /"mime_type":"image\/png"/);
+		assert.ok(!input.includes("aGVsbG8="), "不应上报 base64");
+	});
+
+	test("traceparent：开启后注入真实请求头，与 chat span 一致", async () => {
+		const seen: Array<Record<string, string>> = [];
+		const inner = providerStream([{ message: assistant() }]);
+		const streamFn: StreamFn = (model, context, options) => {
+			seen.push(Object.fromEntries(Object.entries(options?.headers ?? {}).map(([k, v]) => [k, String(v)])));
+			return inner(model, context, options);
+		};
+		const { agent, mem } = setup(streamFn, [], { propagateTraceparent: true });
+		await agent.prompt("hi");
+
+		const [chat] = of(mem, "chat");
+		assert.equal(seen[0]?.traceparent, `00-${chat.traceID}-${chat.spanID}-01`);
+	});
+
+	test("enabled=false：不打补丁、不产生 span", async () => {
+		const { agent, mem, handle } = setup(providerStream([{ message: assistant() }]), [], { enabled: false });
+		assert.equal(Object.hasOwn(agent, "prompt"), false);
+		await agent.prompt("one");
+		assert.equal(mem.spans.length, 0);
+		assert.equal(handle.tracer, undefined);
+	});
+
+	test("detach：还原宿主方法、幂等、不再产生 span", async () => {
 		const { agent, mem, handle } = setup(providerStream([{ message: assistant() }]));
-		const before = agent.prompt;
 		await agent.prompt("one");
 		const count = mem.spans.length;
 		assert.ok(count > 0);
 
 		handle.detach();
-		assert.notEqual(agent.prompt, before);
+		assert.equal(agent.prompt, Object.getPrototypeOf(agent).prompt); // 还原到原型方法
 		await agent.prompt("two");
 		assert.equal(mem.spans.length, count);
+		handle.detach(); // 幂等
 	});
 });
