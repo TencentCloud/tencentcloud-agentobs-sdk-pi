@@ -201,6 +201,9 @@ npm run build
 npm test          # 端到端：真实 Pi session + mock LLM + mock CLS + mock OTLP Collector（含 ~20s 的 cache warming 用例）
 npm run test:fast # 跳过慢用例
 npm run demo      # console 导出器，打印 span 调用树
+npm run demo:agent-core  # 裸 agent-core：真实 Agent + 真实 pi-ai provider（默认本地 mock 接入点）打印 span 树
+                     # 配 REAL_LLM_BASE_URL / REAL_LLM_MODEL / REAL_LLM_API_KEY 走真实模型；
+                     # 加 -- --verify 追加真实 CLS 上报 + SearchLog 按 traceID 回查
 npm run probe     # 只打印 Pi 原始扩展事件时序（不埋点），用于升级 Pi 后复核
 npm run verify:real  # 真实环境：npm pack → pi install → 真实 pi CLI 进程 → 真实 CLS 上报 → SearchLog 回查校验
                      # 需要 CLS_*（密钥需有 SearchLog/DescribeIndex 权限）；设置 CLS_API_KEY 时两条通道都只用 API Key 上报，
