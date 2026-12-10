@@ -64,20 +64,42 @@ function providerStream(replies: Reply[]): StreamFn {
 	};
 }
 
+/**
+ * 只产生一个终止事件的 provider 流（不发 start/message_update）：
+ * produce 正常 resolve 即安静结束，抛错则原样抛给 agent loop。
+ */
+function terminalStream(
+	produce: (model: Parameters<StreamFn>[0], options: Parameters<StreamFn>[2]) => Promise<void>,
+	message: AssistantMessage,
+): StreamFn {
+	return (model, _context, options) =>
+		({
+			[Symbol.asyncIterator]() {
+				let finished = false;
+				return {
+					async next(): Promise<IteratorResult<AssistantMessageEvent>> {
+						if (finished) return { done: true, value: undefined };
+						finished = true;
+						await produce(model, options);
+						return { done: true, value: undefined };
+					},
+				};
+			},
+			result: async () => message,
+		}) as unknown as AssistantMessageEventStream;
+}
+
 /** provider 一直不返回，等着被 abort */
 function hangingStream(): StreamFn {
-	return (model, _context, options) => {
-		const gen = (async function* () {
-			await options?.onPayload?.({}, model);
-			await new Promise<void>((_resolve, reject) => {
-				const signal = options?.signal;
-				if (!signal) return;
-				if (signal.aborted) return reject(new Error("aborted"));
-				signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-			});
-		})();
-		return Object.assign(gen, { result: async () => assistant({ stopReason: "aborted" }) }) as unknown as AssistantMessageEventStream;
-	};
+	return terminalStream(async (model, options) => {
+		await options?.onPayload?.({}, model);
+		await new Promise<void>((_resolve, reject) => {
+			const signal = options?.signal;
+			if (!signal) return;
+			if (signal.aborted) return reject(new Error("aborted"));
+			signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+		});
+	}, assistant({ stopReason: "aborted" }));
 }
 
 const readTool = (name = "read_file"): AgentTool =>
@@ -195,14 +217,11 @@ describe("agent-core adapter", () => {
 	});
 
 	test("provider 报错：状态码来自 onResponse，ENTRY 记 ERROR", async () => {
-		const failing: StreamFn = (model, _context, options) => {
-			const gen = (async function* () {
-				await options?.onPayload?.({}, model);
-				await options?.onResponse?.({ status: 429, headers: { "x-request-id": "req_429" } }, model);
-				throw new Error("429 Too Many Requests");
-			})();
-			return Object.assign(gen, { result: async () => assistant({ stopReason: "error", errorMessage: "429 Too Many Requests" }) }) as unknown as AssistantMessageEventStream;
-		};
+		const failing = terminalStream(async (model, options) => {
+			await options?.onPayload?.({}, model);
+			await options?.onResponse?.({ status: 429, headers: { "x-request-id": "req_429" } }, model);
+			throw new Error("429 Too Many Requests");
+		}, assistant({ stopReason: "error", errorMessage: "429 Too Many Requests" }));
 		const { agent, mem } = setup(failing);
 		await agent.prompt("boom");
 
@@ -216,12 +235,9 @@ describe("agent-core adapter", () => {
 	});
 
 	test("无 onResponse 的 HTTP 错误：状态码从 errorMessage 前缀解析", async () => {
-		const failing: StreamFn = () => {
-			const gen = (async function* () {
-				throw new Error("503 Service Unavailable");
-			})();
-			return Object.assign(gen, { result: async () => assistant({ stopReason: "error", errorMessage: "503 Service Unavailable" }) }) as unknown as AssistantMessageEventStream;
-		};
+		const failing = terminalStream(async () => {
+			throw new Error("503 Service Unavailable");
+		}, assistant({ stopReason: "error", errorMessage: "503 Service Unavailable" }));
 		const { agent, mem } = setup(failing);
 		await agent.prompt("boom");
 
