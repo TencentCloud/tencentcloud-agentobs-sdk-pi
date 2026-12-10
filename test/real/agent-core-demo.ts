@@ -140,6 +140,7 @@ const of = (kind: CLSSpan["spanKind"]) => spans.filter((s) => s.spanKind === kin
 const entry = of("entry")[0];
 const agentSpan = of("agent")[0];
 
+const traceIds = [...new Set(spans.map((s) => s.traceID))];
 console.log(`\n━━━━ span 树（${elapsed}ms，HTTP ${mock ? mock.requests.length : "真实模型"} 次）━━━━`);
 console.log(renderTrees(spans));
 
@@ -153,10 +154,12 @@ const tool = of("tool")[0];
 if (agentSpan && of("step")[0] && tool && tool.parentSpanID !== of("step")[0].spanID) problems.push("tool 没有挂在 step 下");
 if (agentSpan && agentSpan.attribute["gen_ai.agent.type"] !== "pi-agent-core") problems.push("gen_ai.agent.type 不是 pi-agent-core");
 
+console.log(`\n  traceID  : ${traceIds.join(", ")}`);
+if (wantUpload) console.log(`  CLS 检索 : traceID:"${traceIds[0] ?? ""}"`);
 console.log(
-	`\n  统计: entry=${of("entry").length} agent=${of("agent").length} step=${of("step").length} chat=${of("chat").length} tool=${of("tool").length}`,
+	`  统计     : entry=${of("entry").length} agent=${of("agent").length} step=${of("step").length} chat=${of("chat").length} tool=${of("tool").length}`,
 );
-console.log(`  结论: ${problems.length === 0 ? "结构 OK" : `异常 → ${problems.join("；")}`}`);
+console.log(`  结论     : ${problems.length === 0 ? "结构 OK" : `异常 → ${problems.join("；")}`}`);
 
 // ── 6. 可选：真实 CLS 回查 ───────────────────────────────────────────────────
 async function verifyInCls(sent: CLSSpan[]): Promise<void> {
