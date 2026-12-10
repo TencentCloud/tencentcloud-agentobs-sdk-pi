@@ -48,11 +48,35 @@ const resourceLoader = new DefaultResourceLoader({
 });
 ```
 
+```ts
+// 3) 裸 @earendil-works/pi-agent-core（没有 Pi 扩展总线）
+import { Agent } from "@earendil-works/pi-agent-core";
+import { instrumentAgent } from "tencentcloud-agentobs-sdk-pi/agent-core";
+
+const agent = new Agent({ initialState: { model, systemPrompt }, streamFn });
+const obs = instrumentAgent(agent, { serviceName: "my-agent" }); // 原地挂载，不改构造参数
+
+await agent.prompt("...");
+await obs.flush(); // 进程退出前
+```
+
+> `instrumentAgent` 会在 `agent.streamFunction` / `prompt` / `continue` 上打补丁并 `subscribe` 事件，
+> 所以必须在第一次 `await agent.prompt()` 之前调用。`detach()` 原样还原宿主方法；`shutdown()` 会以
+> `INTERRUPTED` 关闭未结束的 entry 并 flush。span 结构与 Pi 扩展版一致，两种宿主可写入同一个日志主题。
+
+agent-core 与 Pi 扩展版的数据差异（同为 5 层结构）：
+
+- 没有 Pi 的 agent 级重试：`pi.agent.attempts` 恒为 1、`pi.agent.retries` 恒为 0；
+- `turn_start` 不带 `turnIndex`，`pi.turn_index` 记为本次 run 内自增序号；
+- TOOL 的 `pi.tool.execute_ms` 直接取 agent-core 的 `durationMs`（比 Pi 版更准）；
+- 额外上报 `pi.runtime=pi-agent-core`、`pi.tool.execution_mode`、`pi.thinking_level`；
+- 不支持低层 `agentLoop()` / `agentLoopContinue()`：它们没有 provider 钩子，取不到 HTTP 状态码与请求 id。
+
 > 扩展在 Pi 启动/`/reload` 时加载，修改环境变量后需要重启 Pi。
 
 ## 配置
 
-显式传给 `createAgentObsExtension()` 的选项优先于环境变量。
+显式传给 `createAgentObsExtension()` / `instrumentAgent()` 的选项优先于环境变量。
 
 | 选项 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
@@ -166,6 +190,7 @@ OTLP 映射说明：
 ## 兼容性
 
 - Pi：`@earendil-works/pi-coding-agent` ≥ 1.3.0（依赖 `before_provider_headers`、`agent_settled`、`context` 等事件）。扩展运行时不 import Pi，只做结构化类型约束。
+- agent-core：`@earendil-works/pi-agent-core` ≥ 1.3.0（`tencentcloud-agentobs-sdk-pi/agent-core` 入口），只依赖 `subscribe` 的 9 个事件与 `streamFunction` / `onPayload` / `onResponse`，同样不 import 宿主包。
 - Node.js ≥ 22.19（与 Pi 1.3.0 一致）。
 
 ## 开发

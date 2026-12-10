@@ -60,6 +60,23 @@ function exporterKey(c: ResolvedConfig): string {
 	}
 }
 
+export function sharedExporter(config: ResolvedConfig, logger: Logger = stderrLogger): SpanExporter {
+	const g = globalState();
+	const key = exporterKey(config);
+	let exporter = g.exporters.get(key);
+	if (!exporter) {
+		exporter = createExporter(config, logger);
+		g.exporters.set(key, exporter);
+	}
+	if (!g.exitHooked) {
+		g.exitHooked = true;
+		process.once("beforeExit", () => {
+			for (const e of g.exporters.values()) void e.shutdown();
+		});
+	}
+	return exporter;
+}
+
 /** 结构化最小 ExtensionAPI，避免运行时依赖 pi 包（类型由 peerDependency 提供） */
 export interface PiLike {
 	on(event: string, handler: (event: any, ctx: any) => unknown): unknown;
@@ -78,21 +95,7 @@ export function createAgentObsExtension(options: CreateExtensionOptions = {}) {
 			if (config.missing.length > 0) logger.warn(`[agentobs-pi] CLS 配置不完整，已降级为 none，缺少：${config.missing.join(", ")}`);
 			for (const w of config.warnings) logger.warn(`[agentobs-pi] ${w}`);
 		}
-		let exporter = options.spanExporter;
-		if (!exporter) {
-			const key = exporterKey(config);
-			exporter = g.exporters.get(key);
-			if (!exporter) {
-				exporter = createExporter(config, logger);
-				g.exporters.set(key, exporter);
-			}
-			if (!g.exitHooked) {
-				g.exitHooked = true;
-				process.once("beforeExit", () => {
-					for (const e of g.exporters.values()) void e.shutdown();
-				});
-			}
-		}
+		const exporter = options.spanExporter ?? sharedExporter(config, logger);
 
 		const instanceId = `i${g.nextInstance++}`;
 		const tracer = new PiTracer(config, exporter, {
