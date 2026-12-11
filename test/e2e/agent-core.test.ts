@@ -382,4 +382,85 @@ describe("agent-core adapter", () => {
 		assert.equal(mem.spans.length, count);
 		handle.detach(); // 幂等
 	});
+
+	test("detach 不覆盖宿主之后替换的 streamFunction", () => {
+		const { agent, handle } = setup(providerStream([{ message: assistant() }]));
+		const mine = providerStream([{ message: assistant({ content: [{ type: "text", text: "mine" }] }) }]);
+		agent.streamFunction = mine;
+		handle.detach();
+		assert.equal(agent.streamFunction, mine, "宿主自己的替换不能被还原掉");
+	});
+
+	test("重复 instrument：复用同一个 handle，span 不翻倍", async () => {
+		const mem = new MemoryExporter();
+		const agent = new Agent({ initialState: { systemPrompt: "sys", model: MODEL, tools: [] }, streamFn: providerStream([{ message: assistant() }]) });
+		const first = instrumentAgent(agent as unknown as AgentCoreLike, { spanExporter: mem, serviceName: "agent-core-test" });
+		const second = instrumentAgent(agent as unknown as AgentCoreLike, { spanExporter: mem, serviceName: "agent-core-test" });
+		assert.equal(second, first, "第二次 instrument 应返回同一个 handle");
+
+		await agent.prompt("hi");
+		assert.equal(of(mem, "entry").length, 1);
+		assert.equal(of(mem, "chat").length, 1);
+	});
+
+	test("空会话 continue()：抛错时不产生 ENTRY", async () => {
+		const { agent, mem } = setup(providerStream([{ message: assistant() }]));
+		await assert.rejects(() => agent.continue!(), /No messages to continue from/);
+		assert.equal(mem.spans.length, 0, "没启动的 run 不应留下任何 span");
+	});
+
+	test("最后一个消息是 assistant 且队列为空：continue() 抛错时不产生 ENTRY", async () => {
+		const { agent, mem } = setup(providerStream([{ message: assistant() }]));
+		await agent.prompt("one");
+		const before = mem.spans.length;
+		await assert.rejects(() => agent.continue!(), /Cannot continue from message role: assistant/);
+		assert.equal(mem.spans.length, before, "被拒的 continue 不应额外产生 span");
+	});
+
+	test("运行中并发 prompt：被拒的调用不动进行中的 trace，也不产生 span", async () => {
+		const slow: StreamFn = (_model, _context, options) => {
+			const gen = (async function* () {
+				await options?.onPayload?.({}, _model);
+				await new Promise((resolve) => setTimeout(resolve, 120));
+				yield { type: "start", partial: assistant() } as AssistantMessageEvent;
+			})();
+			return Object.assign(gen, { result: async () => assistant() }) as unknown as AssistantMessageEventStream;
+		};
+		const { agent, mem } = setup(slow);
+
+		const a = agent.prompt("first");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		await assert.rejects(() => agent.prompt("second"), /already processing/);
+		await a;
+
+		const entries = of(mem, "entry");
+		assert.equal(entries.length, 1, "被拒的调用不应产生 ENTRY");
+		assert.equal(of(mem, "chat").length, 1);
+		const traceIds = new Set(mem.spans.map((s) => s.traceID));
+		assert.equal(traceIds.size, 1, "整次 run 的 span 必须在同一个 trace 下");
+		assert.ok(entries[0].statusCode !== "ERROR", `进行中的 run 不应被误判失败：${entries[0].statusCode}`);
+	});
+
+	test("配置不完整：打印一次告警，不静默丢数据", () => {
+		const keys = ["CLS_ENDPOINT", "CLS_TOPIC_ID", "CLS_API_KEY", "CLS_SECRET_ID", "CLS_SECRET_KEY", "CLS_UIN", "AGENTOBS_EXPORTER", "OTEL_TRACES_EXPORTER"];
+		const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+		for (const k of keys) delete process.env[k];
+		const key = Symbol.for("tencentcloud.agentobs.pi");
+		const global = globalThis as Record<symbol, { warned: boolean }>;
+		// 提示状态是进程级且惰性创建：先确保存在，再临时复位以便断言
+		global[key] ??= { exporters: new Map(), owners: new Map(), nextInstance: 1, warned: false, exitHooked: false } as never;
+		const g = global[key];
+		const warnedBefore = g.warned;
+		g.warned = false;
+		try {
+			const warns: string[] = [];
+			const agent = new Agent({ initialState: { systemPrompt: "sys", model: MODEL, tools: [] }, streamFn: providerStream([{ message: assistant() }]) });
+			instrumentAgent(agent as unknown as AgentCoreLike, { exporter: "cls", logger: { info: () => {}, warn: (m: string) => warns.push(m) } });
+			assert.ok(warns.some((w) => w.includes("CLS 配置不完整")), `应提示配置不完整，实际：${JSON.stringify(warns)}`);
+			assert.ok(warns.some((w) => w.includes("CLS_ENDPOINT")));
+		} finally {
+			for (const k of keys) if (saved[k] !== undefined) process.env[k] = saved[k];
+			g.warned = warnedBefore;
+		}
+	});
 });

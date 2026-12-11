@@ -21,7 +21,7 @@ import { randomUUID } from "node:crypto";
 import process from "node:process";
 import { resolveConfig } from "./config.ts";
 import { type Logger, stderrLogger } from "./exporters.ts";
-import { type CreateExtensionOptions, sharedExporter } from "./index.ts";
+import { type CreateExtensionOptions, sharedExporter, warnConfigOnce } from "./index.ts";
 import { type MinimalCtx, PiTracer } from "./tracer.ts";
 
 /**
@@ -67,6 +67,13 @@ const NOOP_HANDLE: AgentObsHandle = {
 	shutdown: async () => {},
 };
 
+/**
+ * 挂在 agent 实例上的 handle 标记（Symbol.for 跨模块实例也能认出来）：
+ * 同一 agent 重复 instrument 会挂两套 tracer、把 prompt 包两层，导致 span 全部翻倍。
+ */
+const HANDLE_KEY = Symbol.for("tencentcloud.agentobs.pi.agent");
+type MarkedAgent = AgentCoreLike & { [HANDLE_KEY]?: AgentObsHandle };
+
 /** prompt() 的输入可能是 string、单条消息或消息数组；只取 user 的文本，用于 gen_ai.input.messages */
 function promptText(input: unknown): string {
 	const fromMessage = (msg: any): string => {
@@ -84,10 +91,14 @@ function promptText(input: unknown): string {
 }
 
 export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOptions = {}): AgentObsHandle {
+	const marked = agent as MarkedAgent;
+	if (marked[HANDLE_KEY]) return marked[HANDLE_KEY];
+
 	const config = resolveConfig(options);
 	if (!config.enabled) return NOOP_HANDLE;
 
 	const logger: Logger = options.logger ?? stderrLogger;
+	warnConfigOnce(config, logger, "agentobs-agent-core");
 	const exporter = options.spanExporter ?? sharedExporter(config, logger);
 	const tracer = new PiTracer(config, exporter, {
 		getToolDefinitions: () =>
@@ -131,14 +142,29 @@ export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOp
 
 	let turnIndex = 0;
 	let lastStop: string | undefined;
+	/** run() 记下本次调用的输入；真正的 ENTRY 要等 agent_start 确认 run 启动后才开 */
+	let pending: { kind: "prompt" | "continue"; args: any[]; entry?: boolean } | undefined;
 
 	const unsubscribe = agent.subscribe((event) => {
 		switch (event?.type) {
-			case "agent_start":
+			case "agent_start": {
 				turnIndex = 0;
 				lastStop = undefined;
+				const started = pending;
+				// 被 agent-core 拒绝的调用根本走不到这里，因此不会留下 ENTRY
+				safe("before_agent_start", () => {
+					if (!started) return;
+					const text = started.kind === "prompt" ? promptText(started.args[0]) : "";
+					tracer.onBeforeAgentStart(
+						text ? { messageType: "user", prompt: text, images: started.args[1], systemPrompt: agent.state.systemPrompt } : { messageType: "other", systemPrompt: agent.state.systemPrompt },
+						ctx,
+					);
+				});
 				safe("agent_start", () => tracer.onAgentStart(ctx));
+				// 本次 run 已经真正启动；只有启动过的 run 才在结束时结算
+				if (started) started.entry = true;
 				break;
+			}
 			case "turn_start":
 				// agent-core 的 turn_start 不带 turnIndex，按 run 内序号替代
 				safe("turn_start", () => tracer.onTurnStart({ turnIndex: turnIndex++ }, ctx));
@@ -175,7 +201,7 @@ export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOp
 
 	// CHAT 的生命周期挂在 streamFn 上：agent-core 没有 headers / request 回调，
 	// 但 streamFunction 收到的 options 就是最终发给 provider 的那一份（agent-loop.js:271）。
-	agent.streamFunction = (model: any, context: any, streamOptions: any = {}) => {
+	const wrappedStream = (model: any, context: any, streamOptions: any = {}) => {
 		const headers = { ...(streamOptions?.headers ?? {}) };
 		safe("context", () => tracer.onContext(ctx));
 		safe("before_provider_headers", () => tracer.onBeforeProviderHeaders({ headers }, ctx));
@@ -193,28 +219,30 @@ export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOp
 		};
 		return originals.streamFunction.call(agent, model, context, withHooks);
 	};
+	agent.streamFunction = wrappedStream;
 
 	const run = async (kind: "prompt" | "continue", fn: (...args: any[]) => any, args: any[]): Promise<unknown> => {
-		turnIndex = 0;
-		lastStop = undefined;
-		const text = kind === "prompt" ? promptText(args[0]) : "";
-		safe("before_agent_start", () =>
-			tracer.onBeforeAgentStart(
-				text ? { messageType: "user", prompt: text, images: args[1], systemPrompt: agent.state.systemPrompt } : { messageType: "other", systemPrompt: agent.state.systemPrompt },
-				ctx,
-			),
-		);
+		// agent-core 在 activeRun 存在时会直接抛错（"Agent is already processing..."），
+		// 此时既不能动进行中 run 的状态，也不能开 ENTRY。
+		if ((agent as { activeRun?: unknown }).activeRun) return fn.apply(agent, args);
+		const started: { kind: "prompt" | "continue"; args: any[]; entry?: boolean } = { kind, args };
+		pending = started;
 		try {
 			return await fn.apply(agent, args);
 		} finally {
-			// agent-core 没有 agent_settled：一次 run 结束（含失败/abort）就关 ENTRY
-			safe("agent_settled", () => tracer.onAgentSettled({ aborted: lastStop === "aborted" }, ctx));
+			if (pending === started) pending = undefined;
+			// agent-core 没有 agent_settled：真正启动过的 run 结束（含失败/abort）才关 ENTRY
+			if (started.entry) safe("agent_settled", () => tracer.onAgentSettled({ aborted: lastStop === "aborted" }, ctx));
 		}
 	};
 
-	agent.prompt = (...args: any[]) => run("prompt", originals.prompt, args);
-	const continueFn = originals.continue;
-	if (continueFn) agent.continue = (...args: any[]) => run("continue", continueFn, args);
+	const wrappedPrompt = (...args: any[]) => run("prompt", originals.prompt, args);
+	agent.prompt = wrappedPrompt;
+	let wrappedContinue: ((...args: any[]) => Promise<unknown>) | undefined;
+	if (originals.continue) {
+		wrappedContinue = (...args: any[]) => run("continue", originals.continue!, args);
+		agent.continue = wrappedContinue;
+	}
 
 	let detached = false;
 	const detach = (): void => {
@@ -225,12 +253,18 @@ export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOp
 		} catch {
 			// 宿主已销毁
 		}
-		agent.streamFunction = originals.streamFunction;
-		agent.prompt = originals.prompt;
-		if (originals.continue) agent.continue = originals.continue;
+		// 只还原仍是我们包上去的那一层：宿主之后自己换过的方法不能覆盖
+		if (agent.streamFunction === wrappedStream) agent.streamFunction = originals.streamFunction;
+		if (agent.prompt === wrappedPrompt) agent.prompt = originals.prompt;
+		if (originals.continue && agent.continue === wrappedContinue) agent.continue = originals.continue;
+		try {
+			delete marked[HANDLE_KEY];
+		} catch {
+			// 冻结对象等宿主
+		}
 	};
 
-	return {
+	const handle: AgentObsHandle = {
 		tracer,
 		flush: () => exporter.flush(),
 		detach,
@@ -239,4 +273,7 @@ export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOp
 			await tracer.onSessionShutdown(ctx);
 		},
 	};
+	// 幂等标记：重复 instrument 直接复用同一个 handle
+	Object.defineProperty(marked, HANDLE_KEY, { value: handle, configurable: true, enumerable: false });
+	return handle;
 }
