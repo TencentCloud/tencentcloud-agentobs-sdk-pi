@@ -60,6 +60,36 @@ function exporterKey(c: ResolvedConfig): string {
 	}
 }
 
+/**
+ * 配置不全/被降级时提示一次（进程内只提示一次，两种入口共用）。
+ * 缺省时 exporter 会降级为 none，不提示就等于静默丢数据。
+ */
+export function warnConfigOnce(config: ResolvedConfig, logger: Logger, tag: string): void {
+	if (config.missing.length === 0 && config.warnings.length === 0) return;
+	const g = globalState();
+	if (g.warned) return;
+	g.warned = true;
+	if (config.missing.length > 0) logger.warn(`[${tag}] CLS 配置不完整，已降级为 none，缺少：${config.missing.join(", ")}`);
+	for (const w of config.warnings) logger.warn(`[${tag}] ${w}`);
+}
+
+export function sharedExporter(config: ResolvedConfig, logger: Logger = stderrLogger): SpanExporter {
+	const g = globalState();
+	const key = exporterKey(config);
+	let exporter = g.exporters.get(key);
+	if (!exporter) {
+		exporter = createExporter(config, logger);
+		g.exporters.set(key, exporter);
+	}
+	if (!g.exitHooked) {
+		g.exitHooked = true;
+		process.once("beforeExit", () => {
+			for (const e of g.exporters.values()) void e.shutdown();
+		});
+	}
+	return exporter;
+}
+
 /** 结构化最小 ExtensionAPI，避免运行时依赖 pi 包（类型由 peerDependency 提供） */
 export interface PiLike {
 	on(event: string, handler: (event: any, ctx: any) => unknown): unknown;
@@ -73,26 +103,8 @@ export function createAgentObsExtension(options: CreateExtensionOptions = {}) {
 		const logger = options.logger ?? stderrLogger;
 		if (!config.enabled) return;
 		const g = globalState();
-		if ((config.missing.length > 0 || config.warnings.length > 0) && !g.warned) {
-			g.warned = true;
-			if (config.missing.length > 0) logger.warn(`[agentobs-pi] CLS 配置不完整，已降级为 none，缺少：${config.missing.join(", ")}`);
-			for (const w of config.warnings) logger.warn(`[agentobs-pi] ${w}`);
-		}
-		let exporter = options.spanExporter;
-		if (!exporter) {
-			const key = exporterKey(config);
-			exporter = g.exporters.get(key);
-			if (!exporter) {
-				exporter = createExporter(config, logger);
-				g.exporters.set(key, exporter);
-			}
-			if (!g.exitHooked) {
-				g.exitHooked = true;
-				process.once("beforeExit", () => {
-					for (const e of g.exporters.values()) void e.shutdown();
-				});
-			}
-		}
+		warnConfigOnce(config, logger, "agentobs-pi");
+		const exporter = options.spanExporter ?? sharedExporter(config, logger);
 
 		const instanceId = `i${g.nextInstance++}`;
 		const tracer = new PiTracer(config, exporter, {

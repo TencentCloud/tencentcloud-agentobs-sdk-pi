@@ -1,6 +1,13 @@
-# Tencent Cloud CLS observability for Pi coding agent
+# Tencent Cloud CLS observability for Pi (coding-agent / agent-core)
 
-`tencentcloud-agentobs-sdk-pi` 是 [Pi coding agent](https://pi.dev)（`@earendil-works/pi-coding-agent` ≥ 1.3.0）的可观测扩展：订阅 Pi 原生扩展事件，把每次 prompt 转换为腾讯云 AI Agent 可观测规范的 5 层 span（entry → agent → step → chat / tool），支持两种上报通道：
+`tencentcloud-agentobs-sdk-pi` 是 [Pi](https://pi.dev) 生态的可观测 SDK：把每次 prompt 转换为腾讯云 AI Agent 可观测规范的 5 层 span（entry → agent → step → chat / tool），支持两种宿主、两种上报通道。
+
+宿主（二选一）：
+
+- **Pi 扩展**：`@earendil-works/pi-coding-agent` ≥ 1.3.0，订阅 Pi 原生扩展事件，`pi install` 即生效。
+- **裸 agent-core**：`@earendil-works/pi-agent-core` ≥ 1.3.0，`instrumentAgent(agent)` 原地挂载，适用于自建应用。
+
+上报通道：
 
 - **CLS 直传**（默认）：通过 `tencentcloud-cls-sdk-js` 直接写入 CLS，无需 OTLP Collector / sidecar。
 - **OTLP/HTTP**：通过官方 `@opentelemetry/exporter-trace-otlp-proto`（默认 protobuf）/ `-otlp-http`（JSON）发往任意 OTLP 后端（OTel Collector、Jaeger、Tempo、各云 APM 的 OTLP 接入点）。
@@ -21,6 +28,8 @@ ENTRY  enter_application                         ← before_agent_start … agen
 ```
 
 Pi 自动重试（`retry.enabled`）时，同一个 ENTRY/AGENT 下会出现多个 STEP，每个带 `pi.agent.attempt`，失败那次的 CHAT 为 `ERROR` 且带 `http.response.status_code`。
+
+上面的事件来源是 Pi 扩展；裸 `agent-core` 宿主的事件映射见「裸 agent-core 接入」，层级与 CLS schema 完全一致，两种宿主的数据可以落在同一个日志主题里分析。
 
 ## 安装
 
@@ -48,11 +57,87 @@ const resourceLoader = new DefaultResourceLoader({
 });
 ```
 
+```ts
+// 3) 裸 @earendil-works/pi-agent-core（没有 Pi 扩展总线）—— 见下一节
+import { instrumentAgent } from "tencentcloud-agentobs-sdk-pi/agent-core";
+```
+
 > 扩展在 Pi 启动/`/reload` 时加载，修改环境变量后需要重启 Pi。
+
+## 裸 agent-core 接入
+
+宿主只依赖 `@earendil-works/pi-agent-core`（自己 `new Agent({...})`、没有 `pi` CLI 与 `ExtensionAPI`）时用这个入口。判定标准：能拿到 `pi.on(...)` 就用扩展；只有 `agent.subscribe(...)` 就用适配层。
+
+```ts
+import { Agent } from "@earendil-works/pi-agent-core";
+import { instrumentAgent } from "tencentcloud-agentobs-sdk-pi/agent-core";
+
+const agent = new Agent({
+  initialState: { model, systemPrompt: "You are a coding assistant.", tools: [readFileTool] },
+  streamFn: models.streamSimple.bind(models),
+});
+
+// 原地挂载：改写 streamFunction / prompt / continue 并 subscribe 事件，不用改构造参数
+const obs = instrumentAgent(agent, {
+  serviceName: "my-agent",
+  getSessionId: () => conversationId, // 可选；默认 agent.sessionId，再退化为进程内生成的稳定 id
+});
+
+await agent.prompt("读一下 notes.md");
+await obs.flush();
+```
+
+必须在**第一次 `await agent.prompt()` / `continue()` 之前**调用 `instrumentAgent()`，否则那一次运行采不到。
+
+### 选项
+
+| 选项 | 默认值 | 说明 |
+|---|---|---|
+| `serviceName` / `exporter` / `otlp*` … | 同下文「配置」 | 与 `createAgentObsExtension()` 共用同一套选项与环境变量 |
+| `getSessionId` | `agent.sessionId` → 自动生成 | span 的 `sessionID`。空值会被整条丢弃，所以始终有兜底 |
+| `cwd` | `process.cwd()` | 写入 `pi.session.cwd` |
+| `spanExporter` | 按配置创建并进程内共享 | 自定义导出管道（测试 / 自建通道） |
+| `logger` | stderr | 采集内部告警输出 |
+
+### 返回的 handle
+
+| 方法 | 作用 |
+|---|---|
+| `flush()` | 立即冲刷导出队列（进程退出、serverless 返回前调用） |
+| `detach()` | 摘掉补丁并还原宿主方法，不再产生新 span（已开的 entry 不关闭） |
+| `shutdown()` | `detach()` + 把未结束的 entry 记为 `INTERRUPTED` 后 flush |
+| `tracer` | 底层 `PiTracer` 实例；`AGENTOBS_ENABLED=false` 时为 `undefined` |
+
+### 事件映射
+
+| span | 开启 | 关闭 |
+|---|---|---|
+| ENTRY / AGENT | `prompt()` / `continue()` 进入（合成 `before_agent_start`） | 该次 run 结束（`agent_end` 之后合成 `agent_settled`） |
+| STEP | `turn_start` | `turn_end` |
+| CHAT | `streamFunction` 入口（`context` + `before_provider_headers`） | `message_end(assistant)` |
+| TOOL | `tool_execution_start` | `tool_execution_end`（带原生 `durationMs`） |
+
+`http.response.status_code` / `pi.provider.request_id` 来自 `onResponse`，`max_tokens` / `temperature` 来自 `onPayload`；失败与 abort 靠 agent-core 合成的 assistant 消息（`stopReason=error|aborted` + `errorMessage`）判定 `error.type`，此时 `agent_end` 仍会触发，ENTRY 不会泄漏。
+
+### 与 Pi 扩展版的差异
+
+- 没有 Pi 的 agent 级重试：`pi.agent.attempts` 恒为 1、`pi.agent.retries` 恒为 0；
+- `turn_start` 不带 `turnIndex`，`pi.turn_index` 记为本次 run 内自增序号；
+- TOOL 的 `pi.tool.execute_ms` 直接取 agent-core 的 `durationMs`（比 Pi 版更准）；
+- 额外上报 `pi.runtime=pi-agent-core`、`pi.tool.execution_mode`、`pi.thinking_level`；
+- 不支持低层 `agentLoop()` / `agentLoopContinue()`：没有 provider 钩子，取不到 HTTP 状态码与请求 id；
+- 采集异常与上报失败只告警，不影响宿主 agent（与扩展版一致）。
+
+先看效果，不上报：
+
+```sh
+npm run demo:agent-core              # 真实 Agent + 真实 pi-ai provider（默认本地 mock 接入点）
+npm run demo:agent-core -- --verify  # 追加真实 CLS 上报 + SearchLog 按 traceID 回查
+```
 
 ## 配置
 
-显式传给 `createAgentObsExtension()` 的选项优先于环境变量。
+显式传给 `createAgentObsExtension()` / `instrumentAgent()` 的选项优先于环境变量。
 
 | 选项 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
@@ -157,6 +242,7 @@ OTLP 映射说明：
 ## 重复上报
 
 - **同一进程内**：同一份扩展被加载多次（例如既 `pi install` 又放进 `~/.pi/agent/extensions`，或文件扩展 + SDK factory 同时存在），通过 `globalThis` 上的会话归属表去重，只有先到的实例上报。
+- **agent-core 适配层**：`instrumentAgent()` 每个 Agent 实例只调用一次；重复调用会给同一个实例打多份补丁。不同 Agent 共享导出队列（按导出目标指纹），不会重复建连接。
 - **与其他可观测扩展并存**（如阿里云 Pilot 等）：无法在代码层面感知，会各自上报一份，请只启用一个。
 
 ## 隐私
@@ -166,6 +252,7 @@ OTLP 映射说明：
 ## 兼容性
 
 - Pi：`@earendil-works/pi-coding-agent` ≥ 1.3.0（依赖 `before_provider_headers`、`agent_settled`、`context` 等事件）。扩展运行时不 import Pi，只做结构化类型约束。
+- agent-core：`@earendil-works/pi-agent-core` ≥ 1.3.0（`tencentcloud-agentobs-sdk-pi/agent-core` 入口），只依赖 `subscribe` 的 9 个事件与 `streamFunction` / `onPayload` / `onResponse`，同样不 import 宿主包。
 - Node.js ≥ 22.19（与 Pi 1.3.0 一致）。
 
 ## 开发
@@ -176,6 +263,9 @@ npm run build
 npm test          # 端到端：真实 Pi session + mock LLM + mock CLS + mock OTLP Collector（含 ~20s 的 cache warming 用例）
 npm run test:fast # 跳过慢用例
 npm run demo      # console 导出器，打印 span 调用树
+npm run demo:agent-core  # 裸 agent-core：真实 Agent + 真实 pi-ai provider（默认本地 mock 接入点）打印 span 树
+                     # 配 REAL_LLM_BASE_URL / REAL_LLM_MODEL / REAL_LLM_API_KEY 走真实模型；
+                     # 加 -- --verify 追加真实 CLS 上报 + SearchLog 按 traceID 回查
 npm run probe     # 只打印 Pi 原始扩展事件时序（不埋点），用于升级 Pi 后复核
 npm run verify:real  # 真实环境：npm pack → pi install → 真实 pi CLI 进程 → 真实 CLS 上报 → SearchLog 回查校验
                      # 需要 CLS_*（密钥需有 SearchLog/DescribeIndex 权限）；设置 CLS_API_KEY 时两条通道都只用 API Key 上报，
