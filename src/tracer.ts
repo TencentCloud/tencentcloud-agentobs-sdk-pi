@@ -125,6 +125,10 @@ const REQUEST_ID_HEADERS = ["x-request-id", "request-id", "x-tc-requestid", "x-a
 export interface TracerHooks {
 	/** 返回当前活跃工具定义（用于 gen_ai.tool.definitions），可选 */
 	getToolDefinitions?: () => unknown[];
+	/** gen_ai.agent.type 的取值；默认 pi-coding-agent（Pi 扩展宿主），裸 agent-core 传 pi-agent-core */
+	agentType?: string;
+	/** 附加到所有 span 的属性（用于区分宿主，如 pi.runtime），可选 */
+	attributes?: () => Record<string, AttrValue | undefined>;
 }
 
 export class PiTracer {
@@ -468,7 +472,7 @@ export class PiTracer {
 					...common,
 					"gen_ai.span.kind": "agent",
 					"gen_ai.operation.name": "invoke_agent",
-					"gen_ai.agent.type": "pi-coding-agent",
+					"gen_ai.agent.type": this.hooks.agentType ?? "pi-coding-agent",
 					"gen_ai.response.finish_reasons": safeStringify([finish]),
 					"gen_ai.request.model": entry.model,
 					"gen_ai.system": entry.provider,
@@ -652,7 +656,15 @@ export class PiTracer {
 	}
 
 	private sdkAttrs(): Record<string, AttrValue> {
-		return { "telemetry.sdk.name": "tencentcloud-agentobs-sdk-pi", "telemetry.sdk.language": "javascript", "telemetry.sdk.version": VERSION };
+		const attrs: Record<string, AttrValue> = { "telemetry.sdk.name": "tencentcloud-agentobs-sdk-pi", "telemetry.sdk.language": "javascript", "telemetry.sdk.version": VERSION };
+		try {
+			for (const [k, v] of Object.entries(this.hooks.attributes?.() ?? {})) {
+				if (v !== undefined && v !== "") attrs[k] = v;
+			}
+		} catch {
+			// 宿主属性取值失败不影响上报
+		}
+		return attrs;
 	}
 
 	private commonAttrs(s: SessionState, entry: EntryState): Record<string, AttrValue | undefined> {

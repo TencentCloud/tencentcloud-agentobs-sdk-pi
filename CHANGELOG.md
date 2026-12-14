@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- 新增 `tencentcloud-agentobs-sdk-pi/agent-core` 入口：`instrumentAgent(agent)` 给裸 `@earendil-works/pi-agent-core` 的 `Agent` 挂 5 层 span，输出与 Pi 扩展版同一套 CLS schema。
+  - 原地改写 `agent.streamFunction` / `prompt` / `continue` 并 `subscribe` 事件，客户无需改建 Agent，也不需要在运行时 import 宿主包。
+  - CHAT span 由 `streamFunction` + `onPayload` / `onResponse` 组装，能拿到 `http.response.status_code`、`pi.provider.request_id`、`max_tokens` / `temperature`、TTFT；TOOL 用 agent-core 原生的 `durationMs`。
+  - 提供 `flush()` / `detach()` / `shutdown()`；多个宿主按导出目标共享同一个上报队列（`sharedExporter`）。
+  - 与 Pi 版的已知差异：无 agent 级重试（`pi.agent.attempts` 恒 1）、`pi.turn_index` 为本 run 内序号、不支持低层 `agentLoop()`。
+
 ## 0.1.1
 
 - 支持 CLS API Key 鉴权（`apiKey` / `CLS_API_KEY`），请求只带 `x-cls-apikey` 头。多种凭证同时配置时优先级为 API Key > SecretId/SecretKey > UIN。

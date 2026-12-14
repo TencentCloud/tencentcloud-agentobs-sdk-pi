@@ -25,6 +25,10 @@
     "./extension": {
       "types": "./dist/extension.d.ts",
       "import": "./dist/extension.js"
+    },
+    "./agent-core": {
+      "types": "./dist/agent-core.d.ts",
+      "import": "./dist/agent-core.js"
     }
   },
   "files": [
@@ -50,6 +54,7 @@
     "check:package": "npm run build && node --experimental-strip-types --no-warnings test/e2e/package-discovery.ts",
     "probe": "node --experimental-strip-types --no-warnings test/e2e/probe.ts",
     "demo": "npm run build && node --experimental-strip-types --no-warnings test/e2e/demo-console.ts",
+    "demo:agent-core": "npm run build && node --experimental-strip-types --no-warnings test/real/agent-core-demo.ts",
     "verify:real": "npm run build && node --experimental-strip-types --no-warnings test/real/run.ts",
     "verify:harness": "npm run build && node --experimental-strip-types --no-warnings test/real/harness-run.ts",
     "probe:llm": "node --experimental-strip-types --no-warnings test/real/probe-llm.ts",
