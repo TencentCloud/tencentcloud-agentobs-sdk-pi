@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import zlib from "node:zlib";
 import { describe, test } from "node:test";
 import { type CLSSpan, createAgentObsExtension, normalizeEndpoint, resolveConfig } from "../../dist/index.js";
+import { VERSION } from "../../dist/version.js";
 import { createHarness } from "./harness.ts";
 
 const require = createRequire(import.meta.url);
@@ -60,7 +61,7 @@ describe("CLS exporter", () => {
 	test("配置不完整时降级为 none 并列出缺失项", () => {
 		const cfg = resolveConfig({}, { AGENTOBS_EXPORTER: "cls", CLS_ENDPOINT: "x" });
 		assert.equal(cfg.exporter, "none");
-		assert.deepEqual(cfg.missing, ["CLS_TOPIC_ID", "CLS_API_KEY (or CLS_SECRET_ID + CLS_SECRET_KEY, or CLS_UIN)"]);
+		assert.deepEqual(cfg.missing, ["AGENTOBS_TOPIC_ID", "AGENTOBS_API_KEY (or AGENTOBS_SECRET_ID + AGENTOBS_SECRET_KEY, or AGENTOBS_UIN)"]);
 		assert.equal(resolveConfig({}, {}).exporter, "none");
 	});
 
@@ -93,7 +94,7 @@ describe("CLS exporter", () => {
 			assert.equal(req.url, "/structuredlog?topic_id=topic-e2e");
 			assert.match(String(req.headers.authorization), /^q-sign-algorithm=sha1&q-ak=AKIDtest&/);
 			assert.equal(req.headers["content-type"], "application/x-protobuf");
-			assert.match(String(req.headers["user-agent"]), /agentobs-pi-0\.1\.1/);
+			assert.match(String(req.headers["user-agent"]), new RegExp(`agentobs-pi-${VERSION.replaceAll(".", "\\.")}`));
 		}
 
 		const logs = cls.received.flatMap((r) => r.logs);

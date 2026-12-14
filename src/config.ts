@@ -1,6 +1,8 @@
 /**
- * 配置解析。环境变量与 tencentcloud-agentobs-sdk-dsh 对齐（CLS_*、OTEL_*），
- * 另加少量 AGENTOBS_* 开关用于本地调试。显式 options 优先于环境变量。
+ * 配置解析。凭证类变量以 AGENTOBS_* 为准（AGENTOBS_ENDPOINT / _TOPIC_ID / _API_KEY /
+ * _SECRET_ID / _SECRET_KEY / _UIN / _SERVICE_NAME），同时兼容 tencentcloud-agentobs-sdk-dsh
+ * 沿用下来的同名 CLS_* 变量；两者都设置时 AGENTOBS_* 优先并告警一次。
+ * 显式 options 优先于所有环境变量。
  */
 
 export type ExporterKind = "cls" | "otlp" | "console" | "none";
@@ -105,6 +107,20 @@ function envInt(env: NodeJS.ProcessEnv, key: string): number | undefined {
 	return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+/**
+ * 读取具有新旧两个名字的环境变量：AGENTOBS_* 优先，CLS_* 作为兼容回落。
+ * 两者都设且值不同时告警一次（否则用户以为改的名字没生效），告警文案只给变量名、不回显值。
+ */
+function envAlias(env: NodeJS.ProcessEnv, key: string, legacy: string, warnings: string[]): string | undefined {
+	const primary = env[key]?.trim();
+	const fallback = env[legacy]?.trim();
+	if (primary) {
+		if (fallback && fallback !== primary) warnings.push(`both ${key} and ${legacy} are set with different values, using ${key}`);
+		return primary;
+	}
+	return fallback || undefined;
+}
+
 export function parseResourceAttributes(raw: string | undefined): Record<string, string> {
 	const out: Record<string, string> = {};
 	if (!raw) return out;
@@ -130,7 +146,7 @@ export function normalizeEndpoint(raw: string): string {
 	return `https://${v}`;
 }
 
-const API_KEY_INVALID = "CLS_API_KEY (must be printable ASCII without whitespace)";
+const API_KEY_INVALID = "AGENTOBS_API_KEY / CLS_API_KEY (must be printable ASCII without whitespace)";
 const CLS_HOST = /\.cls\.tencent(cs|yun)\.com$/i;
 
 /**
@@ -147,7 +163,7 @@ function clsOtlpHeaders(apiKey: string, topicId: string, opts: AgentObsOptions, 
 		// 地址缺省或非法：交给官方 exporter 处理，这里不注入
 	}
 	if (!CLS_HOST.test(host)) {
-		warnings.push("CLS_API_KEY is set but the OTLP endpoint is not a CLS host, the key is not sent");
+		warnings.push("AGENTOBS_API_KEY / CLS_API_KEY is set but the OTLP endpoint is not a CLS host, the key is not sent");
 		return opts.otlpHeaders;
 	}
 	const present = new Set(
@@ -175,17 +191,18 @@ function resolveOtlpProtocol(opt: OtlpProtocol | undefined, env: NodeJS.ProcessE
 }
 
 export function resolveConfig(opts: AgentObsOptions = {}, env: NodeJS.ProcessEnv = process.env): ResolvedConfig {
-	const endpoint = normalizeEndpoint(opts.endpoint ?? env.CLS_ENDPOINT ?? "");
-	const topicId = opts.topicId ?? env.CLS_TOPIC_ID ?? "";
+	const warnings: string[] = [];
+	const endpoint = normalizeEndpoint(opts.endpoint ?? envAlias(env, "AGENTOBS_ENDPOINT", "CLS_ENDPOINT", warnings) ?? "");
+	const topicId = opts.topicId ?? envAlias(env, "AGENTOBS_TOPIC_ID", "CLS_TOPIC_ID", warnings) ?? "";
 	// API Key 原样放进请求头：空白、控制字符或全角/智能引号等非 ASCII 字符会让每次请求失败，因此启动时就判为配置错误，
 	// 且不静默回退到 secretId/uin（否则用户以为在用 API Key）
-	const rawApiKey = (opts.apiKey ?? env.CLS_API_KEY ?? "").trim();
+	const rawApiKey = (opts.apiKey ?? envAlias(env, "AGENTOBS_API_KEY", "CLS_API_KEY", warnings) ?? "").trim();
 	const hasApiKey = rawApiKey !== "";
 	const apiKeyValid = /^[\x21-\x7e]+$/.test(rawApiKey);
 	const apiKey = apiKeyValid ? rawApiKey : "";
-	const secretId = opts.secretId ?? env.CLS_SECRET_ID ?? "";
-	const secretKey = opts.secretKey ?? env.CLS_SECRET_KEY ?? "";
-	const uin = opts.uin ?? env.CLS_UIN ?? "";
+	const secretId = opts.secretId ?? envAlias(env, "AGENTOBS_SECRET_ID", "CLS_SECRET_ID", warnings) ?? "";
+	const secretKey = opts.secretKey ?? envAlias(env, "AGENTOBS_SECRET_KEY", "CLS_SECRET_KEY", warnings) ?? "";
+	const uin = opts.uin ?? envAlias(env, "AGENTOBS_UIN", "CLS_UIN", warnings) ?? "";
 	const hasStrong = secretId !== "" && secretKey !== "";
 	const hasWeak = uin !== "" && /^\d+$/.test(uin);
 	const hasAuth = hasApiKey ? apiKeyValid : hasStrong || hasWeak;
@@ -201,15 +218,15 @@ export function resolveConfig(opts: AgentObsOptions = {}, env: NodeJS.ProcessEnv
 
 	const missing: string[] = [];
 	if (exporter === "cls" && !clsComplete) {
-		if (!endpoint) missing.push("CLS_ENDPOINT");
-		if (!topicId) missing.push("CLS_TOPIC_ID");
+		if (!endpoint) missing.push("AGENTOBS_ENDPOINT");
+		if (!topicId) missing.push("AGENTOBS_TOPIC_ID");
 		if (!hasAuth) {
 			if (hasApiKey) missing.push(API_KEY_INVALID);
-			else missing.push(uin ? "CLS_UIN (must be digits only)" : "CLS_API_KEY (or CLS_SECRET_ID + CLS_SECRET_KEY, or CLS_UIN)");
+			else missing.push(uin ? "AGENTOBS_UIN (must be digits only)" : "AGENTOBS_API_KEY (or AGENTOBS_SECRET_ID + AGENTOBS_SECRET_KEY, or AGENTOBS_UIN)");
 		}
 		exporter = "none";
 	}
-	const warnings: string[] = [];
+
 	let otlpHeaders = opts.otlpHeaders;
 	if (exporter === "otlp" && hasApiKey) {
 		if (apiKeyValid) otlpHeaders = clsOtlpHeaders(apiKey, topicId, opts, env, warnings);
@@ -233,7 +250,7 @@ export function resolveConfig(opts: AgentObsOptions = {}, env: NodeJS.ProcessEnv
 		secretId,
 		secretKey,
 		uin,
-		serviceName: opts.serviceName ?? env.CLS_SERVICE_NAME ?? env.OTEL_SERVICE_NAME ?? "pi-coding-agent",
+		serviceName: opts.serviceName ?? envAlias(env, "AGENTOBS_SERVICE_NAME", "CLS_SERVICE_NAME", warnings) ?? env.OTEL_SERVICE_NAME ?? "pi-coding-agent",
 		resourceAttributes: { ...parseResourceAttributes(env.OTEL_RESOURCE_ATTRIBUTES), ...(opts.resourceAttributes ?? {}) },
 		captureContent: opts.captureContent ?? captureEnv ?? true,
 		contentMaxChars: opts.contentMaxChars ?? envInt(env, "AGENTOBS_CONTENT_MAX_CHARS") ?? 128_000,

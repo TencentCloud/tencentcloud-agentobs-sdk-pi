@@ -1,6 +1,6 @@
 {
   "name": "tencentcloud-agentobs-sdk-pi",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Tencent Cloud observability extension for Pi coding agent (>=1.3.0) — GenAI traces (entry/agent/step/chat/tool) uploaded directly to CLS or via OTLP/HTTP",
   "type": "module",
   "license": "Apache-2.0",

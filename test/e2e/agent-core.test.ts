@@ -442,7 +442,7 @@ describe("agent-core adapter", () => {
 	});
 
 	test("配置不完整：打印一次告警，不静默丢数据", () => {
-		const keys = ["CLS_ENDPOINT", "CLS_TOPIC_ID", "CLS_API_KEY", "CLS_SECRET_ID", "CLS_SECRET_KEY", "CLS_UIN", "AGENTOBS_EXPORTER", "OTEL_TRACES_EXPORTER"];
+		const keys = ["AGENTOBS_ENDPOINT", "AGENTOBS_TOPIC_ID", "AGENTOBS_API_KEY", "AGENTOBS_SECRET_ID", "AGENTOBS_SECRET_KEY", "AGENTOBS_UIN", "CLS_ENDPOINT", "CLS_TOPIC_ID", "CLS_API_KEY", "CLS_SECRET_ID", "CLS_SECRET_KEY", "CLS_UIN", "AGENTOBS_EXPORTER", "OTEL_TRACES_EXPORTER"];
 		const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
 		for (const k of keys) delete process.env[k];
 		const key = Symbol.for("tencentcloud.agentobs.pi");
@@ -457,7 +457,7 @@ describe("agent-core adapter", () => {
 			const agent = new Agent({ initialState: { systemPrompt: "sys", model: MODEL, tools: [] }, streamFn: providerStream([{ message: assistant() }]) });
 			instrumentAgent(agent as unknown as AgentCoreLike, { exporter: "cls", logger: { info: () => {}, warn: (m: string) => warns.push(m) } });
 			assert.ok(warns.some((w) => w.includes("CLS 配置不完整")), `应提示配置不完整，实际：${JSON.stringify(warns)}`);
-			assert.ok(warns.some((w) => w.includes("CLS_ENDPOINT")));
+			assert.ok(warns.some((w) => w.includes("AGENTOBS_ENDPOINT")));
 		} finally {
 			for (const k of keys) if (saved[k] !== undefined) process.env[k] = saved[k];
 			g.warned = warnedBefore;

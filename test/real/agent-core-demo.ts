@@ -2,7 +2,7 @@
 // → instrumentAgent() 采集 → 打印 5 层 span 树。
 //
 // 默认走本进程内的 OpenAI 兼容 mock（不发外网、不需要密钥）；配置 REAL_LLM_* 时走真实模型接入点。
-// 加 --verify 时同时真实上报 CLS，并用 SearchLog 按 traceID 回查（需要 CLS_ENDPOINT/TOPIC_ID/SECRET_*）。
+// 加 --verify 时同时真实上报 CLS，并用 SearchLog 按 traceID 回查（需要 AGENTOBS_ENDPOINT/TOPIC_ID/SECRET_*，兼容 CLS_*）。
 //
 //   npm run demo:agent-core
 //   REAL_LLM_BASE_URL=... REAL_LLM_MODEL=... REAL_LLM_API_KEY=... npm run demo:agent-core
@@ -162,18 +162,24 @@ console.log(
 console.log(`  结论     : ${problems.length === 0 ? "结构 OK" : `异常 → ${problems.join("；")}`}`);
 
 // ── 6. 可选：真实 CLS 回查 ───────────────────────────────────────────────────
+/** AGENTOBS_* 优先，CLS_* 兼容 */
+function pick(primary: string, legacy: string): string | undefined {
+	return process.env[primary]?.trim() || process.env[legacy]?.trim() || undefined;
+}
+
 async function verifyInCls(sent: CLSSpan[]): Promise<void> {
-	const endpoint = process.env.CLS_ENDPOINT?.trim();
-	const topicId = process.env.CLS_TOPIC_ID?.trim();
-	const secretId = process.env.CLS_SECRET_ID?.trim();
-	const secretKey = process.env.CLS_SECRET_KEY?.trim();
+	// AGENTOBS_* 优先，CLS_* 兼容（CLS_TOKEN 走云 API 回查）
+	const endpoint = pick("AGENTOBS_ENDPOINT", "CLS_ENDPOINT");
+	const topicId = pick("AGENTOBS_TOPIC_ID", "CLS_TOPIC_ID");
+	const secretId = pick("AGENTOBS_SECRET_ID", "CLS_SECRET_ID");
+	const secretKey = pick("AGENTOBS_SECRET_KEY", "CLS_SECRET_KEY");
 	if (!endpoint || !topicId || !secretId || !secretKey) {
-		console.log("\n  --verify 跳过：需要 CLS_ENDPOINT / CLS_TOPIC_ID / CLS_SECRET_ID / CLS_SECRET_KEY");
+		console.log("\n  --verify 跳过：需要 AGENTOBS_ENDPOINT / AGENTOBS_TOPIC_ID / AGENTOBS_SECRET_ID / AGENTOBS_SECRET_KEY（兼容 CLS_*）");
 		return;
 	}
 	const region = regionFromEndpoint(endpoint);
 	if (!region) {
-		console.log(`\n  --verify 跳过：无法从 CLS_ENDPOINT 推导地域（${endpoint}）`);
+		console.log(`\n  --verify 跳过：无法从 endpoint 推导地域（${endpoint}）`);
 		return;
 	}
 	const traceId = sent.find((s) => s.spanKind === "entry")?.traceID;

@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - 新增 `tencentcloud-agentobs-sdk-pi/agent-core` 入口：`instrumentAgent(agent)` 给裸 `@earendil-works/pi-agent-core` 的 `Agent` 挂 5 层 span，输出与 Pi 扩展版同一套 CLS schema。
   - 原地改写 `agent.streamFunction` / `prompt` / `continue` 并 `subscribe` 事件，客户无需改建 Agent，也不需要在运行时 import 宿主包。
   - CHAT span 由 `streamFunction` + `onPayload` / `onResponse` 组装，能拿到 `http.response.status_code`、`pi.provider.request_id`、`max_tokens` / `temperature`、TTFT；TOOL 用 agent-core 原生的 `durationMs`。
   - 提供 `flush()` / `detach()` / `shutdown()`；多个宿主按导出目标共享同一个上报队列（`sharedExporter`）。
   - 与 Pi 版的已知差异：无 agent 级重试（`pi.agent.attempts` 恒 1）、`pi.turn_index` 为本 run 内序号、不支持低层 `agentLoop()`。
+- 环境变量统一为 `AGENTOBS_*`：新增 `AGENTOBS_ENDPOINT` / `AGENTOBS_TOPIC_ID` / `AGENTOBS_API_KEY` / `AGENTOBS_SECRET_ID` / `AGENTOBS_SECRET_KEY` / `AGENTOBS_UIN` / `AGENTOBS_SERVICE_NAME`，与已有的 `AGENTOBS_EXPORTER` 等开关保持一致。
+  - 原有的 `CLS_*` 名字全部保留，只设旧变量的配置无需改动；两者同时设置且值不同时以 `AGENTOBS_*` 为准，并在启动时告警一次（只给变量名，不回显值）。
+  - CLS 配置不全的提示改为使用 `AGENTOBS_*` 名字；`AGENTOBS_API_KEY` 非法时的提示同时列出新名与旧名。
+  - `npm run verify:real` / `verify:harness` / `demo:agent-core` 同样优先读取 `AGENTOBS_*`。
 
 ## 0.1.1
 

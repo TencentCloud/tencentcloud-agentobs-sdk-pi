@@ -18,9 +18,14 @@ function fail(msg: string): never {
 	console.error(`✖ ${msg}`);
 	process.exit(2);
 }
-function requireEnv(name: string): string {
-	const v = process.env[name]?.trim();
-	if (!v) fail(`missing env ${name}`);
+/** 读环境变量：AGENTOBS_* 优先，CLS_* 兼容（与 SDK 的 resolveConfig 一致） */
+function envOr(primary: string, legacy: string): string | undefined {
+	const v = process.env[primary]?.trim() || process.env[legacy]?.trim();
+	return v || undefined;
+}
+function requireEnv(name: string, legacy?: string): string {
+	const v = legacy ? envOr(name, legacy) : process.env[name]?.trim();
+	if (!v) fail(`missing env ${legacy ? `${name} (or ${legacy})` : name}`);
 	return v;
 }
 function validateLlmUrl(raw: string): string {
@@ -33,14 +38,14 @@ const mask = (s: string) => (s.length <= 8 ? "***" : `${s.slice(0, 4)}…${s.sli
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const CLS = {
-	endpoint: requireEnv("CLS_ENDPOINT"),
-	topicId: requireEnv("CLS_TOPIC_ID"),
-	secretId: requireEnv("CLS_SECRET_ID"),
-	secretKey: requireEnv("CLS_SECRET_KEY"),
+	endpoint: requireEnv("AGENTOBS_ENDPOINT", "CLS_ENDPOINT"),
+	topicId: requireEnv("AGENTOBS_TOPIC_ID", "CLS_TOPIC_ID"),
+	secretId: requireEnv("AGENTOBS_SECRET_ID", "CLS_SECRET_ID"),
+	secretKey: requireEnv("AGENTOBS_SECRET_KEY", "CLS_SECRET_KEY"),
 };
-const API_KEY = process.env.CLS_API_KEY?.trim() || "";
+const API_KEY = envOr("AGENTOBS_API_KEY", "CLS_API_KEY") ?? "";
 const region = process.env.CLS_REGION?.trim() || regionFromEndpoint(CLS.endpoint);
-if (!region) fail(`cannot infer region from CLS_ENDPOINT=${CLS.endpoint}, set CLS_REGION`);
+if (!region) fail(`cannot infer region from endpoint=${CLS.endpoint}, set CLS_REGION`);
 const api = new ClsApi({ secretId: CLS.secretId, secretKey: CLS.secretKey, token: process.env.CLS_TOKEN, region, host: process.env.CLS_API_HOST });
 
 const REAL_LLM = process.env.REAL_LLM_BASE_URL

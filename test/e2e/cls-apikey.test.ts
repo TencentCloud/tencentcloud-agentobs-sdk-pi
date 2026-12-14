@@ -14,7 +14,7 @@ const require = createRequire(import.meta.url);
 const { AsyncClient, LogGroup } = require("tencentcloud-cls-sdk-js");
 
 const BASE = { CLS_ENDPOINT: "ap-guangzhou.cls.tencentcs.com", CLS_TOPIC_ID: "topic-1" };
-const API_KEY_INVALID = "CLS_API_KEY (must be printable ASCII without whitespace)";
+const API_KEY_INVALID = "AGENTOBS_API_KEY / CLS_API_KEY (must be printable ASCII without whitespace)";
 
 interface Received {
 	url: string;
@@ -85,9 +85,9 @@ describe("API Key 配置解析", () => {
 		assert.equal(cfg.apiKey, "cls_ik_opt");
 	});
 
-	test("缺鉴权时提示里包含 CLS_API_KEY", () => {
+	test("缺鉴权时提示里包含 AGENTOBS_API_KEY", () => {
 		const cfg = resolveConfig({ exporter: "cls" }, BASE);
-		assert.deepEqual(cfg.missing, ["CLS_API_KEY (or CLS_SECRET_ID + CLS_SECRET_KEY, or CLS_UIN)"]);
+		assert.deepEqual(cfg.missing, ["AGENTOBS_API_KEY (or AGENTOBS_SECRET_ID + AGENTOBS_SECRET_KEY, or AGENTOBS_UIN)"]);
 	});
 
 	for (const [label, key] of [
