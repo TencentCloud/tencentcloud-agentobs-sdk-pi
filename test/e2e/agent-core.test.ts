@@ -102,6 +102,23 @@ function hangingStream(): StreamFn {
 	}, assistant({ stopReason: "aborted" }));
 }
 
+/** 用显式信号暂停真实 Agent 的 provider 流，避免依赖 sleep 来猜测 run 是否已启动。 */
+function pausedProvider(beforeHooks = false, message = assistant()) {
+	const ready = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const streamFn = terminalStream(async (model, options) => {
+		const hooks = async () => {
+			await options?.onPayload?.({ max_tokens: 256 }, model);
+			await options?.onResponse?.({ status: 200, headers: {} }, model);
+		};
+		if (!beforeHooks) await hooks();
+		ready.resolve();
+		await release.promise;
+		if (beforeHooks) await hooks();
+	}, message);
+	return { streamFn, ready: ready.promise, resume: release.resolve };
+}
+
 const readTool = (name = "read_file"): AgentTool =>
 	({
 		name,
@@ -391,6 +408,192 @@ describe("agent-core adapter", () => {
 		assert.equal(agent.streamFunction, mine, "宿主自己的替换不能被还原掉");
 	});
 
+	test("shutdown：在途 run 的迟到结算不重新创建 SessionState，允许重新 instrument", { timeout: 10_000 }, async () => {
+		const provider = pausedProvider();
+		const { agent, mem, handle } = setup(provider.streamFn);
+		const sessions = handle.tracer!["sessions"];
+		const running = agent.prompt("first");
+		let closedSpans = 0;
+		try {
+			await provider.ready;
+			assert.equal(sessions.size, 1);
+			assert.equal(of(mem, "entry").length, 0);
+			await assert.rejects(() => agent.prompt("second"), /already processing/);
+
+			await handle.shutdown();
+			assert.equal(sessions.size, 0);
+			assert.equal(of(mem, "entry").length, 1);
+			assert.equal(attr(of(mem, "entry")[0], "error.type"), "INTERRUPTED");
+			assert.equal(attr(of(mem, "agent")[0], "error.type"), "INTERRUPTED");
+			closedSpans = mem.spans.length;
+		} finally {
+			provider.resume();
+			await running;
+		}
+		assert.equal(sessions.size, 0, "迟到的 agent_settled 不应创建空 session");
+		assert.equal(mem.spans.length, closedSpans);
+		assert.equal(agent.state.errorMessage, undefined, "shutdown 不应中止宿主 run");
+
+		await handle.shutdown(); // 重复调用不应再次关闭 entry
+		assert.equal(sessions.size, 0);
+		assert.equal(mem.spans.length, closedSpans);
+
+		const nextMem = new MemoryExporter();
+		const next = instrumentAgent(agent as unknown as AgentCoreLike, { spanExporter: nextMem });
+		assert.notEqual(next, handle);
+		await agent.prompt("after shutdown");
+		assert.equal(of(nextMem, "entry").length, 1);
+		assert.equal(of(nextMem, "entry")[0].statusCode, "OK");
+		assert.equal(mem.spans.length, closedSpans);
+		await next.shutdown();
+	});
+
+	test("shutdown：flush 期间迟到的 provider 钩子仍转发给宿主，但不创建 session", { timeout: 10_000 }, async () => {
+		const provider = pausedProvider(true, toolUse([{ id: "c1", name: "read_file", args: { path: "a.txt" } }]));
+		const nextStream = providerStream([{ message: assistant() }]);
+		let requests = 0;
+		const stream: StreamFn = (...args) => (requests++ === 0 ? provider.streamFn : nextStream)(...args);
+		const { agent, mem, handle } = setup(stream, [readTool()]);
+		const sessions = handle.tracer!["sessions"];
+		const flushStarted = Promise.withResolvers<void>();
+		const finishFlush = Promise.withResolvers<void>();
+		mem.flush = async () => {
+			flushStarted.resolve();
+			await finishFlush.promise;
+		};
+		const callbacks: Array<[string, number]> = [];
+		agent.onPayload = () => { callbacks.push(["payload", sessions.size]); };
+		agent.onResponse = () => { callbacks.push(["response", sessions.size]); };
+
+		const running = agent.prompt("first");
+		let shuttingDown: Promise<void> | undefined;
+		try {
+			await provider.ready;
+			assert.equal(sessions.size, 1);
+			shuttingDown = handle.shutdown();
+			await flushStarted.promise;
+			assert.equal(sessions.size, 0);
+			const closedSpans = mem.spans.length;
+
+			provider.resume();
+			await running;
+			assert.equal(requests, 2, "宿主应完成工具调用后的下一轮请求");
+			assert.deepEqual(callbacks, [["payload", 0], ["response", 0], ["payload", 0], ["response", 0]],
+				"迟到的 provider 钩子和下一轮请求不能重新创建 session，宿主回调仍需执行");
+			assert.equal(sessions.size, 0, "迟到的结算不应创建空 session");
+			assert.equal(mem.spans.length, closedSpans);
+		} finally {
+			provider.resume();
+			finishFlush.resolve();
+			await running;
+			await shuttingDown;
+		}
+		assert.equal(sessions.size, 0);
+	});
+
+	test("shutdown：getSessionId 同步重入时，关闭当前采集栈创建的 entry", { timeout: 10_000 }, async () => {
+		let triggered = false;
+		let stopping: Promise<void> | undefined;
+		let detachedImmediately = false;
+		const fixture = setup(providerStream([{ message: assistant() }]), [], {
+			getSessionId: () => {
+				if (!triggered) {
+					triggered = true;
+					stopping = fixture.handle.shutdown();
+					detachedImmediately = fixture.agent.prompt === Object.getPrototypeOf(fixture.agent).prompt;
+				}
+				return "reentrant-session";
+			},
+		});
+		const { agent, mem, handle } = fixture;
+		await agent.prompt("first");
+		assert.ok(stopping);
+		await stopping;
+		assert.equal(detachedImmediately, true, "重入 shutdown 仍须立即摘掉补丁");
+		const sessions = handle.tracer!["sessions"];
+		assert.deepEqual([...sessions.values()].map((s) => ({ sid: s.sid, hasEntry: !!s.entry })), [],
+			"getSessionId 返回后才创建的 entry 也必须被关闭和清理");
+		assert.equal(of(mem, "entry").length, 1);
+		assert.equal(attr(of(mem, "entry")[0], "error.type"), "INTERRUPTED");
+		assert.equal(of(mem, "agent").length, 1);
+		assert.equal(agent.state.errorMessage, undefined);
+	});
+
+	test("shutdown：清理时重入和并发调用共享 flush，失败后允许重试", { timeout: 10_000 }, async () => {
+		let duringClose = false;
+		let triggered = false;
+		let nested: Promise<void> | undefined;
+		const fixture = setup(providerStream([{ message: assistant() }]), [], {
+			getSessionId: () => {
+				if (duringClose && !triggered) {
+					triggered = true;
+					nested = fixture.handle.shutdown();
+				}
+				return "reentrant-close";
+			},
+		});
+		const { agent, mem, handle } = fixture;
+		await agent.prompt("normal run");
+		const sessions = handle.tracer!["sessions"];
+		assert.equal(sessions.size, 1);
+		const closedSpans = mem.spans.length;
+		const flushStarted = Promise.withResolvers<void>();
+		const flush = Promise.withResolvers<void>();
+		let flushCalls = 0;
+		mem.flush = () => {
+			flushCalls++;
+			flushStarted.resolve();
+			return flush.promise;
+		};
+		duringClose = true;
+		const first = handle.shutdown();
+		const sizeAtReturn = sessions.size;
+		await flushStarted.promise;
+		const second = handle.shutdown();
+		const results = Promise.allSettled([first, second, ...(nested ? [nested] : [])]);
+		const error = new Error("flush failed");
+		try {
+			assert.ok(nested, "清理 session 时也会调用宿主 getSessionId");
+			assert.equal(sizeAtReturn, 0, "非重入的 shutdown 仍同步删除 session");
+			assert.equal(flushCalls, 1, "同一 shutdown 的并发调用不应重复 flush");
+		} finally {
+			flush.reject(error);
+			await results;
+		}
+		for (const result of await results) {
+			assert.equal(result.status, "rejected");
+			if (result.status === "rejected") assert.equal(result.reason, error);
+		}
+		mem.flush = async () => { flushCalls++; };
+		await handle.shutdown();
+		assert.equal(flushCalls, 2);
+		assert.equal(sessions.size, 0);
+		assert.equal(mem.spans.length, closedSpans);
+	});
+
+	test("detach：不提前关闭在途 entry，正常结算后仍可 shutdown 清理 session", { timeout: 10_000 }, async () => {
+		const provider = pausedProvider();
+		const { agent, mem, handle } = setup(provider.streamFn);
+		const sessions = handle.tracer!["sessions"];
+		const running = agent.prompt("first");
+		try {
+			await provider.ready;
+			handle.detach();
+			assert.equal(sessions.size, 1);
+			assert.equal(of(mem, "entry").length, 0);
+		} finally {
+			provider.resume();
+			await running;
+		}
+		assert.equal(of(mem, "entry").length, 1);
+		assert.equal(of(mem, "entry")[0].statusCode, "OK");
+		assert.equal(attr(of(mem, "entry")[0], "error.type"), undefined);
+		const closedSpans = mem.spans.length;
+		await handle.shutdown();
+		assert.equal(sessions.size, 0);
+		assert.equal(mem.spans.length, closedSpans);
+	});
+
 	test("重复 instrument：复用同一个 handle，span 不翻倍", async () => {
 		const mem = new MemoryExporter();
 		const agent = new Agent({ initialState: { systemPrompt: "sys", model: MODEL, tools: [] }, streamFn: providerStream([{ message: assistant() }]) });
@@ -404,9 +607,13 @@ describe("agent-core adapter", () => {
 	});
 
 	test("空会话 continue()：抛错时不产生 ENTRY", async () => {
-		const { agent, mem } = setup(providerStream([{ message: assistant() }]));
+		const { agent, mem, handle } = setup(providerStream([{ message: assistant() }]));
 		await assert.rejects(() => agent.continue!(), /No messages to continue from/);
 		assert.equal(mem.spans.length, 0, "没启动的 run 不应留下任何 span");
+		assert.equal(handle.tracer!["sessions"].size, 0);
+		await handle.shutdown();
+		assert.equal(handle.tracer!["sessions"].size, 0);
+		assert.equal(mem.spans.length, 0);
 	});
 
 	test("最后一个消息是 assistant 且队列为空：continue() 抛错时不产生 ENTRY", async () => {

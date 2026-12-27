@@ -131,12 +131,20 @@ export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOp
 		},
 	} as unknown as MinimalCtx;
 
+	let shuttingDown = false;
+	let activeCallbacks = 0;
 	// 采集逻辑内部异常只告警，绝不影响宿主 agent
 	const safe = (name: string, fn: () => void): void => {
+		// shutdown 已关闭会话，在途 provider 钩子与 run 结算不能再创建状态；
+		// 普通 detach 不关闭 entry，仍允许已启动的 run 结算。
+		if (shuttingDown) return;
+		activeCallbacks++;
 		try {
 			fn();
 		} catch (err) {
 			logger.warn(`[agentobs-agent-core] ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
+		} finally {
+			activeCallbacks--;
 		}
 	};
 
@@ -264,13 +272,29 @@ export function instrumentAgent(agent: AgentCoreLike, options: InstrumentAgentOp
 		}
 	};
 
+	let shutdownInFlight: Promise<void> | undefined;
 	const handle: AgentObsHandle = {
 		tracer,
 		flush: () => exporter.flush(),
 		detach,
-		shutdown: async () => {
-			detach();
-			await tracer.onSessionShutdown(ctx);
+		shutdown: () => {
+			if (shutdownInFlight) return shutdownInFlight;
+			shuttingDown = true;
+			// 先登记结算 Promise：detach / onSessionShutdown 也可能同步调用宿主代码并重入 shutdown。
+			let complete!: (work: Promise<void>) => void;
+			const completion = new Promise<void>((resolve) => { complete = resolve; });
+			shutdownInFlight = completion;
+			complete((async () => {
+				try {
+					detach();
+					// getSessionId 等宿主回调可以在采集栈内调用 shutdown；待该同步栈退出后再清理。
+					if (activeCallbacks > 0) await Promise.resolve();
+					await tracer.onSessionShutdown(ctx);
+				} finally {
+					shutdownInFlight = undefined;
+				}
+			})());
+			return completion;
 		},
 	};
 	// 幂等标记：重复 instrument 直接复用同一个 handle
